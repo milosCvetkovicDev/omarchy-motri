@@ -1,6 +1,6 @@
 .pragma library
 
-// Validation, state and decisions for milos.llama (pure functions; tests/tst_model.qml).
+// Validation, state and decisions for Motri (pure functions; tests/tst_model.qml).
 // Everything bin/llama-info.sh prints is treated as untrusted even though the helper already
 // re-shapes it: a closed schema, finite numbers in range, short strings without control or bidi
 // characters, identifiers from an allowlisted alphabet. plain() additionally removes < > & for
@@ -38,6 +38,9 @@ var IDENT = /^[A-Za-z0-9][A-Za-z0-9._:\/+-]{0,127}$/
 var UNIT_NAME = /^llama[A-Za-z0-9_-]{0,59}$/
 // serverProgram: "/" or "~/", then allowlisted characters only (segments are checked apart)
 var PROGRAM = /^(~\/|\/)[A-Za-z0-9._\/+-]+$/
+// The widget's own transient unit for a port without a unit: this prefix plus the port. The same
+// name is built in bin/llama-info.sh and bin/llama-ctl.sh (3.0.0; 2.x used milos-llama-server-).
+var TRANSIENT_PREFIX = "motri-llama-server-"
 // Unit names read from a process's cgroup (display only)
 var OWNER_NAME = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$/
 var BUILD = /^[A-Za-z0-9._-]{1,64}$/
@@ -143,7 +146,7 @@ function unitsArg(map) {
 function unitFor(port, map) {
   var k = String(port)
   if (map && has(map, k) && UNIT_NAME.test(map[k])) return { name: map[k], kind: "service" }
-  return { name: "milos-llama-server-" + port, kind: "transient" }
+  return { name: TRANSIENT_PREFIX + port, kind: "transient" }
 }
 
 // serverProgram: the one program a start runs for a port without a unit (owner pick 2026-12-10).
@@ -277,7 +280,7 @@ function validateServer(o) {
     server: oneOf(o.server, SERVER, "error"),
     role: o.role === "router" || o.role === "single" ? o.role : "",
     build: typeof o.build === "string" && BUILD.test(o.build) ? o.build : "",
-    unit: service ? o.unit : "milos-llama-server-" + port,
+    unit: service ? o.unit : TRANSIENT_PREFIX + port,
     unitKind: service ? "service" : "transient",
     unitState: oneOf(o.unitState, UNIT_STATE, "unknown"),
     owner: typeof o.owner === "string" && OWNER_NAME.test(o.owner) ? o.owner : "",
@@ -1029,13 +1032,13 @@ function snippets(baseUrl, model) {
 
 function demoSingle(state, extra) {
   var s = {
-    port: 8080, server: "off", role: null, build: null, unit: "milos-llama-server-8080", unitKind: "transient",
+    port: 8080, server: "off", role: null, build: null, unit: TRANSIENT_PREFIX + "8080", unitKind: "transient",
     unitState: "inactive", owner: null, ownerSeen: false, metricsState: "unavailable", slotsState: "unavailable",
     metrics: null, slots: null, props: null, modelsState: "unavailable", modelsTotal: null, models: null
   }
   if (state !== "off") {
     s.server = "ready"; s.role = "single"; s.build = "b12977-1579b0254"; s.unitState = "active"
-    s.owner = "milos-llama-server-8080"; s.ownerSeen = true; s.metricsState = "ok"; s.slotsState = "ok"
+    s.owner = TRANSIENT_PREFIX + "8080"; s.ownerSeen = true; s.metricsState = "ok"; s.slotsState = "ok"
     s.metrics = { prompt_tokens_total: 18234, prompt_tokens_seconds: 912.4, tokens_predicted_total: 5310,
                   predicted_tokens_seconds: 38.2, requests_processing: state === "gen" ? 1 : 0,
                   requests_deferred: 0, n_tokens_max: 9120 }

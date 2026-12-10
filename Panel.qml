@@ -5,12 +5,12 @@ import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
-// Panel for milos.llama: one block per configured server (LlamaServer.qml), the switch state,
+// Panel for Motri: one block per configured server (LlamaServer.qml), the switch state,
 // copy-ready snippets for the selected model, and the GPU. Every Text is PlainText; values
 // arrive already validated by Model.validate() in BarWidget.qml. Colors are theme roles only.
 Panel {
   id: root
-  moduleName: "milos.llama"
+  moduleName: "io.github.miloscvetkovicdev.motri"
   manageIpc: false
 
   property var anchorItem: null

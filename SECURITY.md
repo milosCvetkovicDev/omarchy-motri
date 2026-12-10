@@ -2,7 +2,7 @@
 
 ## What this plugin can do
 
-`milos.llama` is an Omarchy shell plugin. Like every Omarchy plugin it runs unsandboxed inside the
+Motri (`io.github.miloscvetkovicdev.motri`) is an Omarchy shell plugin. Like every Omarchy plugin it runs unsandboxed inside the
 shell process, with your user's rights. It needs no root. The README lists what it reads, which
 services it can start and stop, and how it treats untrusted text, under "Network, files and
 processes" and "Security".
@@ -27,7 +27,7 @@ security page choose **Report a vulnerability**, or open
 available, open an issue that says only that you have a security report, with no details, and wait
 for a private channel. Please include in the report:
 
-- the commit you run (`git -C ~/.config/omarchy/plugins/milos.llama rev-parse HEAD` when the plugin
+- the commit you run (`git -C ~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri rev-parse HEAD` when the plugin
   was installed with `omarchy plugin add`),
 - your Omarchy version and the llama.cpp build,
 - what you saw, and the smallest steps that reproduce it.

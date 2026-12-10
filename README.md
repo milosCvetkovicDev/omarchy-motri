@@ -2,15 +2,16 @@
   <img src="assets/logo.svg" width="140" alt="A llama looks out of a status bar; its neck is a level meter">
 </p>
 
-<h1 align="center">llama.cpp for the Omarchy bar</h1>
+<h1 align="center">Motri</h1>
 
 <p align="center">
-  See what your local <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a> servers are doing, from the bar:<br>
+  <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a>, watched from the Omarchy bar: see what your local llama.cpp servers are doing,<br>
   the loaded model, live tokens per second, and a panel to load, unload, start and stop them.
 </p>
 
-`milos.llama` is an Omarchy shell plugin: a bar widget and a panel for `llama-server` on
-`127.0.0.1`, in single-model and router mode. It asks loopback ports only, sends no API key and
+llama.cpp's `llama-server`, watched from the bar: Motri (`io.github.miloscvetkovicdev.motri`) is an
+Omarchy shell plugin, a bar widget and a panel for `llama-server` on `127.0.0.1`, in single-model
+and router mode. It asks loopback ports only, sends no API key and
 needs no root.
 
 - **In the bar:** the generating model and its tokens/s, or what is loading, or the loaded model's
@@ -50,28 +51,89 @@ program.
 omarchy plugin add https://github.com/milosCvetkovicDev/omarchy-llama.git --enable
 ```
 
-Omarchy clones the repository into `~/.config/omarchy/plugins/milos.llama`. `--enable` asks which
-bar section the widget goes to (it preselects `right`). Without `--enable`, `omarchy plugin add`
-asks whether to enable the plugin; if you say no, turn it on later with
-`omarchy plugin enable milos.llama`.
+Omarchy clones the repository into `~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri`.
+`--enable` asks which bar section the widget goes to (it preselects `right`). Without `--enable`,
+`omarchy plugin add` asks whether to enable the plugin; if you say no, turn it on later with
+`omarchy plugin enable io.github.miloscvetkovicdev.motri`.
 
 A plugin runs unsandboxed inside the shell, so read the code before you enable one.
 [SECURITY.md](SECURITY.md) says what this one can do and how to report a problem.
 
 ## Update
 
+Coming from 2.x (`milos.llama`)? Follow [From 2.x](#from-2x-milosllama) first; an update in place
+does not move it.
+
 ```sh
-omarchy plugin update milos.llama
+omarchy plugin update io.github.miloscvetkovicdev.motri
 ```
 
 It shows the incoming diff and asks before it applies it.
 
-Updating from a version without `serverProgram`: the default `ports` was `8080,9931`, and a port
-without a unit started the fixed `~/.local/bin/qwen4-server`. If you relied on either, set them:
+### From 2.x (`milos.llama`)
+
+3.0.0 renames the plugin to Motri. The id changes from `milos.llama` to
+`io.github.miloscvetkovicdev.motri`, and the widget's transient unit from
+`milos-llama-server-<port>` to `motri-llama-server-<port>`. Omarchy names a plugin's folder after
+its id when it adds the plugin, and the bar entry names the id too, so do not update a 2.x copy in
+place: `omarchy plugin update` would leave a folder named `milos.llama` holding the new id, and the
+bar entry pointing at the old one. Without an id it updates every plugin, showing each diff and
+asking first unless you pass `--yes`; answer no for `milos.llama`, and move it by hand instead with
+the steps below. If the update already went through, the same steps fix it; run all four, in order:
+
+1. While the old widget is still on the bar, note its section and settings. This prints its bar
+   entry; a key that is missing has no value set (the default):
+
+   ```sh
+   jq -c '.bar.layout | to_entries[] | .key as $s | .value[]
+     | if type == "string" then {id: .} else . end
+     | select(.id == "milos.llama") | {section: $s} + .' ~/.config/omarchy/shell.json
+   ```
+
+2. Stop every server the old widget started. 3.0.0 looks for the new unit name only, so it would
+   show such a server as started outside the widget and could not stop it:
+
+   ```sh
+   systemctl --user list-units 'milos-llama-server-*'
+   systemctl --user stop milos-llama-server-<port>
+   systemctl --user reset-failed 'milos-llama-server-*'   # clears units that had already failed
+   ```
+
+3. Take the old widget off the bar and remove the plugin. `disable` drops its bar entry together
+   with its settings:
+
+   ```sh
+   omarchy plugin disable milos.llama
+   omarchy plugin remove milos.llama
+   ```
+
+4. Add it again with `--enable`, as under [Install](#install), and pick the section you noted
+   (`omarchy bar move` places it more exactly; `omarchy bar set` needs the widget on the bar).
+   Then set each value you noted, for example:
+
+   ```sh
+   omarchy bar set io.github.miloscvetkovicdev.motri ports '9931,9932'
+   omarchy bar set io.github.miloscvetkovicdev.motri serverProgram '~/.local/bin/llama-start'
+   omarchy bar set io.github.miloscvetkovicdev.motri pollSeconds 3 --json
+   ```
+
+   `units` is set the same way as `ports`.
+
+`bin/llama-report.sh` still accepts `milos-llama-server-<port>`, so the request history of a
+server that 2.x started stays readable. Name that unit, as the default units do not include it:
 
 ```sh
-omarchy bar set milos.llama ports '8080,9931'
-omarchy bar set milos.llama serverProgram '~/.local/bin/qwen4-server'
+bash ~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri/bin/llama-report.sh 7d text milos-llama-server-<port>,llama
+```
+
+### From a version without `serverProgram`
+
+The default `ports` was `8080,9931`, and a port without a unit started the fixed
+`~/.local/bin/qwen4-server`. If you relied on either, set them after the move above:
+
+```sh
+omarchy bar set io.github.miloscvetkovicdev.motri ports '8080,9931'
+omarchy bar set io.github.miloscvetkovicdev.motri serverProgram '~/.local/bin/qwen4-server'
 ```
 
 A server the old version started on a port you no longer watch keeps running, out of the swap
@@ -123,7 +185,7 @@ Per widget in `~/.config/omarchy/shell.json`:
 | Key | Default | Meaning |
 |---|---|---|
 | `ports` | `9931` | llama-server ports on 127.0.0.1: comma-separated integers 1-65535, at most 4, duplicates dropped; anything else is refused as a whole and the bar shows `?` |
-| `units` | `9931=llama` | `port=unit` pairs for servers that have their own systemd user unit file; a port not listed uses the widget's transient unit `milos-llama-server-<port>`. A mapped unit name must start with `llama` and match `^llama[A-Za-z0-9_-]{0,59}$` (at most 64 characters, no dots, no `@`, `.service` is added), so a typo cannot point start, stop or restart at an unrelated service such as `pipewire`; anything else is refused as a whole |
+| `units` | `9931=llama` | `port=unit` pairs for servers that have their own systemd user unit file; a port not listed uses the widget's transient unit `motri-llama-server-<port>`. A mapped unit name must start with `llama` and match `^llama[A-Za-z0-9_-]{0,59}$` (at most 64 characters, no dots, no `@`, `.service` is added), so a typo cannot point start, stop or restart at an unrelated service such as `pipewire`; anything else is refused as a whole |
 | `serverProgram` | empty | the one program that start runs for every port without a `units` entry (see [Start and stop](#start-and-stop)); empty: such a port shows no start or restart, and the panel says so. An absolute or `~/` path from `A-Z a-z 0-9 . _ / + -`, no empty, `.` or `..` segment, at most 256 characters, no arguments; anything else is refused and the bar shows `?` |
 | `pollSeconds` | `3` | bar refresh interval, 2-60 s (1.5 s while a request runs or a switch waits, 2 s while the panel is open, at least 10 s while nothing listens) |
 
@@ -220,13 +282,13 @@ For a port with a `units` entry, start, stop, restart and logs use that unit
 (`systemctl --user start llama.service`, `journalctl --user -u llama.service`).
 
 Other ports use a transient unit: `start` runs the program named in `serverProgram` as
-`milos-llama-server-<port>` (`systemd-run --user`, `Type=exec`), with the port in
+`motri-llama-server-<port>` (`systemd-run --user`, `Type=exec`), with the port in
 `LLAMA_ARG_PORT`, llama-server's own environment variable for `--port`. One program serves every
 such port. It is empty by default, and then such a port shows no start or restart, only a note in
 the panel. Set it, for example, to a script of your own:
 
 ```sh
-omarchy bar set milos.llama serverProgram '~/.local/bin/llama-start'
+omarchy bar set io.github.miloscvetkovicdev.motri serverProgram '~/.local/bin/llama-start'
 ```
 
 Before a start, and before a restart stops anything, the control helper checks the program and
@@ -249,8 +311,8 @@ systemd owns the process tree, so stop reaches every child, there are no PID fil
 in the user journal:
 
 ```sh
-journalctl --user -u milos-llama-server-9932 -f
-systemctl --user stop milos-llama-server-9932
+journalctl --user -u motri-llama-server-9932 -f
+systemctl --user stop motri-llama-server-9932
 ```
 
 A server that cannot be executed fails the start with a notification; one that exits with an
@@ -272,10 +334,10 @@ time, the generation time, the token counts and `truncated` for every finished r
 reads those lines (read-only, nothing is sent to a server and nothing is written):
 
 ```bash
-bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh today
-bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh 7d
-bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh 24h json
-bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh 7d text milos-llama-server-9932,llama
+bash ~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri/bin/llama-report.sh today
+bash ~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri/bin/llama-report.sh 7d
+bash ~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri/bin/llama-report.sh 24h json
+bash ~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri/bin/llama-report.sh 7d text motri-llama-server-9932,llama
 ```
 
 One row per local day, unit and model: finished requests, generation tokens/s (median and the
@@ -358,7 +420,7 @@ finish on their own deadlines, at most about 4 s.
 Offline and dependency-free beyond the tools the widget uses:
 
 ```sh
-bash ~/.config/omarchy/plugins/milos.llama/tests/run-tests.sh
+bash ~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri/tests/run-tests.sh
 ```
 
 A fake llama-server (`tests/fake-llama.py`) sends markup, wrong types, out-of-range numbers,
@@ -392,15 +454,15 @@ fixture and polls again.
 ## Removing
 
 ```sh
-systemctl --user stop milos-llama-server-<port>   # for each port where the widget started a server
-omarchy plugin remove milos.llama
+systemctl --user stop motri-llama-server-<port>   # for each port where the widget started a server
+omarchy plugin remove io.github.miloscvetkovicdev.motri
 ```
 
 `omarchy plugin remove` deletes the plugin folder when it is a git checkout, which is what
 `omarchy plugin add` makes. A linked folder is only unlinked. A folder without a `.git` directory
-(a hand-made copy) is moved to `~/.config/omarchy/plugins/.milos.llama.bak.<UTC timestamp>`
+(a hand-made copy) is moved to `~/.config/omarchy/plugins/.io.github.miloscvetkovicdev.motri.bak.<UTC timestamp>`
 instead; delete that backup yourself when you no longer need it. Nothing else stays behind: systemd unloads the transient unit when it stops (a
-failed one stays listed until `systemctl --user reset-failed milos-llama-server-<port>`); its log
+failed one stays listed until `systemctl --user reset-failed motri-llama-server-<port>`); its log
 lines stay in the user journal until journald rotates them.
 
 ## Issues and security

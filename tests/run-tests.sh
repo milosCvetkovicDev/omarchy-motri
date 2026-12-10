@@ -1,5 +1,5 @@
 #!/usr/bin/bash
-# milos.llama regression tests. Offline: bin/llama-info.sh runs against tests/fake-llama.py on free
+# Motri regression tests. Offline: bin/llama-info.sh runs against tests/fake-llama.py on free
 # loopback ports (one or two at a time) with good, hostile, oversized, loading, foreign, auth,
 # disabled, slow and router answers; the fake server records every request, so the suite asserts
 # what the helper asked (autoload=false on every per-model GET, nothing for a model that is not
@@ -194,7 +194,7 @@ check "good/bar: idle slot with only id and n_ctx (real b12977 shape)" \
 check "good/bar: /props read for the role and name, no GPU" \
   "$S.props.alias == \"qwen4\" and $S.propsState == \"ok\" and .gpu == null" "$out"
 check "good/bar: transient unit, state from the allowlist" \
-  "$S.unit == \"milos-llama-server-$port\" and $S.unitKind == \"transient\"
+  "$S.unit == \"motri-llama-server-$port\" and $S.unitKind == \"transient\"
    and ($S.unitState | IN(\"active\", \"activating\", \"deactivating\", \"reloading\", \"failed\", \"inactive\", \"unknown\"))" "$out"
 check "good/bar: listener seen; owner is null or a unit name" \
   "$S.ownerSeen == true and ($S.owner == null or ($S.owner | test(\"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}\$\")))" "$out"
@@ -568,7 +568,7 @@ printf '#!/usr/bin/bash\nexit 0\n' >"$sbhome/prog/a b"
 /usr/bin/chmod 770 -- "$sbhome/prog/groupw"
 /usr/bin/ln -s -- /usr/bin/true "$sbhome/prog/link"
 /usr/bin/ln -s -- "$sbhome/prog/a b" "$sbhome/prog/spaced"
-unit=milos-llama-server-$p.service
+unit=motri-llama-server-$p.service
 # prog_case <name> <expected stderr line> <args...>
 prog_case() {
   local name=$1 want=$2
@@ -642,7 +642,7 @@ expect "qml program: the note shows whenever the program is missing" \
 for args in "stop $p" "restart $p /usr/bin/true" "start $p /usr/bin/true" "stop $p llama-v2-test-nounit" \
   "restart $p llama-v2-test-nounit" "start $p llama-v2-test-nounit"; do
   read -r -a argv <<<"$args"
-  unit=milos-llama-server-$p.service
+  unit=motri-llama-server-$p.service
   [ "${#argv[@]}" -eq 3 ] && [[ ${argv[2]} == llama* ]] && unit=${argv[2]}.service
   sandbox_ctl "${argv[@]}" 2>"$tmp/ctl.err"
   rc=$?
@@ -858,7 +858,7 @@ fi
 report="$root/bin/llama-report.sh"
 fixture="$here/fixtures/journal-report.jsonl"
 out=$(TZ=UTC /usr/bin/bash "$report" 7d json - <"$fixture" 2>/dev/null)
-Q='.rows[] | select(.unit == "milos-llama-server-8080")'
+Q='.rows[] | select(.unit == "motri-llama-server-18080")'
 I='.rows[] | select(.model == "inkling-mini")'
 check "report: schema, period and four rows (day, unit, model)" \
   '.v == 1 and .since == "7d" and (.rows | length) == 4' "$out"
@@ -882,7 +882,7 @@ check "report: a reused port and task id belong to the model spawned last, on it
 check "report: a spawn line with a hostile name gives the model \"unknown\"" \
   '[.rows[] | select(.model == "unknown")] | length == 1 and .[0].requests == 1 and .[0].total_ms_p50 == null' "$out"
 check "report: warnings and errors counted by class, text never copied" \
-  '(.warnings | length) == 1 and .warnings[0].count == 2 and .warnings[0].what == "srv operator()" and .warnings[0].unit == "milos-llama-server-8080" and (.errors | length) == 1 and .errors[0].what == "srv send_error" and .errors[0].count == 1' "$out"
+  '(.warnings | length) == 1 and .warnings[0].count == 2 and .warnings[0].what == "srv operator()" and .warnings[0].unit == "motri-llama-server-18080" and (.errors | length) == 1 and .errors[0].what == "srv send_error" and .errors[0].count == 1' "$out"
 check "report: unit failures from systemd counted" '.unitFailures == 1' "$out"
 check "report: no markup characters anywhere" 'tostring | test("[<>&]") | not' "$out"
 # Review finding 1 (2026-12-10): on a real journal systemd's "Failed with result" line comes from the
@@ -925,10 +925,24 @@ for bad in "" "7" "7w" "1000d" "0d" "today;id" "-1h" "1h 2h"; do
 done
 out=$(/usr/bin/bash "$report" 1d xml - </dev/null 2>/dev/null)
 check "report: bad format refused" '.error == "invalid format"' "$out"
-for bad in "llama;id" "other" "llama,,llama" "milos-llama-server-0" "milos-llama-server-99999999" "llama,llama"; do
+for bad in "llama;id" "other" "llama,,llama" "motri-llama-server-0" "motri-llama-server-99999999" \
+  "milos-llama-server-0" "milos-llama-server-99999999" "motri-llama-server-" "motri-server-1" "llama,llama" \
+  "motri-llama-server-01808" "milos-llama-server-01808"; do
   out=$(/usr/bin/bash "$report" 1d json "$bad" </dev/null 2>/dev/null)
   check "report: bad units '${bad:0:28}' refused" '.error == "invalid units"' "$out"
 done
+# 3.0.0: the widget's unit is motri-llama-server-<port>; the 2.x name milos-llama-server-<port>
+# stays accepted so the history of a server started by 2.x can still be read. Offline: the stdin
+# units name both prefixes, and a 2.x server's request gives its own row.
+out=$(printf '%s\n' \
+  '{"MESSAGE":"0.00.869.454 I srv    load_model: loading model '"'"'/home/x/models/old-model.gguf'"'"'","_PID":"700","__REALTIME_TIMESTAMP":"1796472000000000","_SYSTEMD_USER_UNIT":"milos-llama-server-18081.service"}' \
+  '{"MESSAGE":"1.00.000.001 I slot print_timing: id  0 | task 1 |        eval time =    2000.00 ms /    40 tokens (   50.00 ms per token,    20.00 tokens per second)","_PID":"700","__REALTIME_TIMESTAMP":"1796472060000001","_SYSTEMD_USER_UNIT":"milos-llama-server-18081.service"}' \
+  '{"MESSAGE":"1.00.000.004 I slot      release: id  0 | task 1 | stop processing: n_tokens = 240, truncated = 0","_PID":"700","__REALTIME_TIMESTAMP":"1796472060000003","_SYSTEMD_USER_UNIT":"milos-llama-server-18081.service"}' |
+  TZ=UTC /usr/bin/bash "$report" 7d json - 2>/dev/null)
+check "report: stdin units name the 3.0.0 and the 2.x prefix" \
+  '.v == 1 and .units == ["motri-llama-server-18080","milos-llama-server-18081","llama"]' "$out"
+check "report: a 2.x unit's request history is read" \
+  '[.rows[] | select(.unit == "milos-llama-server-18081")] | length == 1 and .[0].model == "old-model" and .[0].requests == 1 and .[0].gen_tps_p50 == 20' "$out"
 out=$(/usr/bin/bash "$report" 1d json - extra </dev/null 2>/dev/null)
 check "report: a fourth argument refused" '.error == "invalid arguments"' "$out"
 

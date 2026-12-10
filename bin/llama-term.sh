@@ -1,5 +1,5 @@
 #!/usr/bin/bash
-# milos.llama helper: run the given argv in the user's terminal. The command is passed as separate
+# Motri helper: run the given argv in the user's terminal. The command is passed as separate
 # arguments and never through a shell string.
 set -u
 

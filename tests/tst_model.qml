@@ -13,8 +13,8 @@ TestCase {
   }
 
   function single(port, extra) {
-    var s = { port: port, server: "ready", role: "single", unit: "milos-llama-server-" + port,
-              unitKind: "transient", unitState: "active", owner: "milos-llama-server-" + port, ownerSeen: true,
+    var s = { port: port, server: "ready", role: "single", unit: "motri-llama-server-" + port,
+              unitKind: "transient", unitState: "active", owner: "motri-llama-server-" + port, ownerSeen: true,
               metricsState: "ok", slotsState: "ok", metrics: null,
               slots: [{ id: 0, task: -1, processing: false, n_decoded: null }],
               props: { alias: "qwen4", n_ctx: 65536, reasoning: [] } }
@@ -94,15 +94,18 @@ TestCase {
   function test_unit_for() {
     var map = Model.parseUnits("9931=llama").map
     compare(Model.unitFor(9931, map), { name: "llama", kind: "service" })
-    compare(Model.unitFor(8080, map), { name: "milos-llama-server-8080", kind: "transient" })
-    compare(Model.unitFor(8080, { "8080": "pipewire" }), { name: "milos-llama-server-8080", kind: "transient" })
+    compare(Model.unitFor(18080, map), { name: "motri-llama-server-18080", kind: "transient" })
+    compare(Model.unitFor(18080, { "18080": "pipewire" }), { name: "motri-llama-server-18080", kind: "transient" })
     // The helper's unit: a service only under the llama rule; the transient name stays valid
-    var svc = Model.validateServer({ port: 9931, unit: "pipewire", unitKind: "service" })
-    compare(svc.unit, "milos-llama-server-9931")
+    var svc = Model.validateServer({ port: 19931, unit: "pipewire", unitKind: "service" })
+    compare(svc.unit, "motri-llama-server-19931")
     compare(svc.unitKind, "transient")
-    var tr = Model.validateServer({ port: 8080, unit: "milos-llama-server-8080", unitKind: "transient" })
-    compare(tr.unit, "milos-llama-server-8080")
+    var tr = Model.validateServer({ port: 18080, unit: "motri-llama-server-18080", unitKind: "transient" })
+    compare(tr.unit, "motri-llama-server-18080")
     compare(tr.unitKind, "transient")
+    // The 2.x name (milos-llama-server-<port>) is not the widget's unit any more (3.0.0, no legacy)
+    var old = Model.validateServer({ port: 18080, unit: "milos-llama-server-18080", unitKind: "transient" })
+    compare(old.unit, "motri-llama-server-18080")
     compare(Model.validateServer({ port: 9931, unit: "llama", unitKind: "service" }).unitKind, "service")
   }
 
@@ -207,7 +210,7 @@ TestCase {
     compare(s.unit, "llama")
     compare(s.owner, "")
     compare(s.ownerSeen, false)
-    compare(Model.validateServer({ port: 1, unit: "../../x" }).unit, "milos-llama-server-1")
+    compare(Model.validateServer({ port: 1, unit: "../../x" }).unit, "motri-llama-server-1")
   }
 
   function test_validate_numbers_in_range() {
@@ -1072,7 +1075,8 @@ TestCase {
   function test_local_path() {
     compare(Model.localPath("file:///tmp/a b é%2541/"), "/tmp/a b é%41")
     compare(Model.localPath("file:///tmp/a%20b/"), "/tmp/a b")
-    compare(Model.localPath("file:///home/u/.config/omarchy/plugins/milos.llama"), "/home/u/.config/omarchy/plugins/milos.llama")
+    compare(Model.localPath("file:///home/u/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri"),
+            "/home/u/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri")
     // PR 5 review R2-8: the root and a path that starts with "//" (a host in disguise) are refused
     compare(Model.localPath("file:///"), "")
     compare(Model.localPath("file:////host/share/"), "")

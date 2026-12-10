@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Fake llama-server for the milos.llama regression tests. Loopback only, test use only.
+"""Fake llama-server for the Motri regression tests. Loopback only, test use only.
 
 Usage: fake-llama.py <scenario> <port-file>
   scenario:

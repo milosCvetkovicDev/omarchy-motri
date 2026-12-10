@@ -1,20 +1,20 @@
 {
   "schemaVersion": 1,
-  "id": "milos.llama",
-  "name": "llama.cpp",
-  "version": "2.0.0",
+  "id": "io.github.miloscvetkovicdev.motri",
+  "name": "Motri",
+  "version": "3.0.0",
   "author": "Milos",
   "license": "MIT",
-  "description": "Local llama.cpp llama-servers in the bar, single-model and router mode: models, state, live tokens/s, context, GPU memory, load/unload/switch with a one-model swap guard, copy-ready OpenAI and Anthropic endpoint snippets, logs and start/stop.",
+  "description": "llama.cpp servers on this machine, in the bar: single-model and router mode, models, state, live tokens/s, context, GPU memory, load/unload/switch with a one-model swap guard, copy-ready OpenAI and Anthropic endpoint snippets, logs and start/stop.",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "llama.cpp",
-    "description": "Status of local llama-servers on 127.0.0.1 with model switching and developer shortcuts.",
+    "displayName": "Motri",
+    "description": "llama.cpp servers on 127.0.0.1: status, model switching and developer shortcuts.",
     "category": "System",
-    "aliases": ["llama", "llamacpp", "llm", "qwen", "inkling"],
+    "aliases": ["motri", "llama", "llamacpp", "llm", "qwen", "inkling"],
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
@@ -35,14 +35,14 @@
         "key": "units",
         "type": "string",
         "label": "systemd user units per port",
-        "description": "port=unit pairs for servers with their own unit file, e.g. 9931=llama. A unit name must start with llama (^llama[A-Za-z0-9_-]{0,59}$); any other name refuses the whole setting. Other ports use the widget's unit milos-llama-server-<port>. A mapped port's role is known only once it has answered this session; until then a start is refused while another model is loaded.",
+        "description": "port=unit pairs for servers with their own unit file, e.g. 9931=llama. A unit name must start with llama (^llama[A-Za-z0-9_-]{0,59}$); any other name refuses the whole setting. Other ports use the widget's unit motri-llama-server-<port>. A mapped port's role is known only once it has answered this session; until then a start is refused while another model is loaded.",
         "defaultValue": "9931=llama"
       },
       {
         "key": "serverProgram",
         "type": "string",
         "label": "Program that starts a port without a unit",
-        "description": "Absolute or ~/ path of one program (no arguments) that start runs for every port without a units entry, in the transient unit milos-llama-server-<port>, with the port in LLAMA_ARG_PORT. Empty (the default): such a port offers no start. Characters [A-Za-z0-9._/+-] only; the file and every folder above it must be owned by you or root and not writable by group or others.",
+        "description": "Absolute or ~/ path of one program (no arguments) that start runs for every port without a units entry, in the transient unit motri-llama-server-<port>, with the port in LLAMA_ARG_PORT. Empty (the default): such a port offers no start. Characters [A-Za-z0-9._/+-] only; the file and every folder above it must be owned by you or root and not writable by group or others.",
         "defaultValue": ""
       },
       {

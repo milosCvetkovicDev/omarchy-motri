@@ -1,5 +1,5 @@
 #!/usr/bin/bash
-# milos.llama helper: control one local llama-server.
+# Motri helper: control one local llama-server.
 #
 # Usage: llama-ctl.sh start|restart <port> [<unit>|<program>]
 #        llama-ctl.sh stop|logs <port> [<unit>]
@@ -9,7 +9,7 @@
 # - with <unit> (from the widget's `units` setting, for a server that has a real unit file, e.g.
 #   the router's llama.service): `systemctl --user start|stop|restart <unit>.service`, and logs
 #   follow that unit;
-# - without it: the transient unit milos-llama-server-<port>, which `start` creates with
+# - without it: the transient unit motri-llama-server-<port>, which `start` creates with
 #   systemd-run around <program> (the widget's `serverProgram` setting; without one, start and
 #   restart fail), passing the port as LLAMA_ARG_PORT (llama-server's own environment variable
 #   for --port). The program is checked before anything else runs (check_program) and systemd-run
@@ -25,7 +25,8 @@
 # named; no dots, no @, no path), a program (start and restart only) is "/" or "~/" plus
 # [A-Za-z0-9._/+-] with no empty, . or .. segment and at most 256 characters, a model id matches
 # the same identifier rule as llama-info.sh, and extra arguments are refused (exit 2). The
-# transient name milos-llama-server-<port> is built here from the validated port.
+# transient name motri-llama-server-<port> is built here from the validated port (2.x used
+# milos-llama-server-<port>; a server still running under that name is stopped by hand, see README).
 # stop and start read the unit's ActiveState first; a state that cannot be read (no output, a
 # timeout, the user manager unreachable) is a failure, never a no-op success. Only "inactive"
 # (and "failed", which is reset) makes stop a successful no-op.
@@ -78,10 +79,10 @@ case $action in
     elif [ "$#" -eq 3 ]; then
       { [ "$action" = start ] || [ "$action" = restart ]; } && prog_ok "$arg" || usage
       PROG=$arg
-      UNIT="milos-llama-server-$port.service"
+      UNIT="motri-llama-server-$port.service"
       TRANSIENT=1
     else
-      UNIT="milos-llama-server-$port.service"
+      UNIT="motri-llama-server-$port.service"
       TRANSIENT=1
     fi
     ;;
@@ -206,7 +207,7 @@ start() {
   # inactive or failed. A failed earlier run keeps the unit name loaded; clear it before reuse
   /usr/bin/timeout -k 1 3 /usr/bin/systemctl --user reset-failed -- "$UNIT" 2>/dev/null
   if ! /usr/bin/timeout -k 2 10 /usr/bin/systemd-run --user --quiet \
-    --unit="$UNIT" --description="llama-server on port $port (milos.llama widget)" \
+    --unit="$UNIT" --description="llama-server on port $port (Motri widget)" \
     --setenv=LLAMA_ARG_PORT="$port" \
     --property=Type=exec --property=KillMode=control-group --property=TimeoutStopSec=20 \
     -- "$SERVER"; then

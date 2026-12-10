@@ -1,13 +1,15 @@
 #!/usr/bin/bash
-# milos.llama helper: per-request history of the local llama-servers, read from the systemd user
+# Motri helper: per-request history of the local llama-servers, read from the systemd user
 # journal (read-only; nothing is sent to a server and nothing is written).
 #
 # Usage: llama-report.sh <period> [text|json] [<units>|-]     (a fourth argument is refused)
 #   <period>  today | yesterday (since yesterday 00:00) | <N>h | <N>d   with N from 1 to 999
 #   <units>   comma-separated systemd user units, at most 4: the widget's transient unit
-#             milos-llama-server-<port> or a unit matching ^llama[A-Za-z0-9_-]{0,59}$.
-#             Default: milos-llama-server-8080,llama
-#   -         read `journalctl -o json` lines from stdin instead of the journal (tests)
+#             motri-llama-server-<port>, its 2.x name milos-llama-server-<port> (to read the
+#             history of a server started before 3.0.0), or a unit matching ^llama[A-Za-z0-9_-]{0,59}$.
+#             Default: motri-llama-server-8080,llama
+#   -         read `journalctl -o json` lines from stdin instead of the journal (tests; the units
+#             are then motri-llama-server-18080,milos-llama-server-18081,llama)
 #
 # What llama-server b12977 logs for every finished request (checked in the journal, 2026-12-05):
 #   slot print_timing: id N | task T | prompt eval time = X ms / N tokens (...)
@@ -53,7 +55,7 @@ readonly CAT=/usr/bin/cat
 readonly TIMEOUT=/usr/bin/timeout
 readonly JOURNALCTL=/usr/bin/journalctl
 readonly CAP=67108864
-readonly UNIT_RE='^(llama[A-Za-z0-9_-]{0,59}|milos-llama-server-([0-9]{1,5}))$'
+readonly UNIT_RE='^(llama[A-Za-z0-9_-]{0,59}|(motri|milos)-llama-server-([0-9]{1,5}))$'
 readonly GREP='time = +[0-9.]+ ms / +[0-9]+ tokens|stop processing: n_tokens|spawning server instance with name=|load_model: loading model|^(\[[0-9]+\] )?[0-9.]+ [EW] |Failed with result'
 
 die() {
@@ -65,7 +67,7 @@ die() {
 
 period=$1
 format=${2:-text}
-units_arg=${3:-milos-llama-server-8080,llama}
+units_arg=${3:-motri-llama-server-8080,llama}
 
 case "$period" in
 today | yesterday) since=$period ;;
@@ -79,7 +81,7 @@ esac
 stdin=0
 if [ "$units_arg" = "-" ]; then
   stdin=1
-  units_arg=milos-llama-server-8080,llama
+  units_arg=motri-llama-server-18080,milos-llama-server-18081,llama
 fi
 [[ "$units_arg" =~ ^[A-Za-z0-9_,-]{1,300}$ ]] || die "invalid units"
 case "$units_arg" in ,* | *, | *,,*) die "invalid units" ;; esac
@@ -89,9 +91,10 @@ unit_flags=()
 seen=,
 for u in "${units[@]}"; do
   [[ "$u" =~ $UNIT_RE ]] || die "invalid units"
-  if [ -n "${BASH_REMATCH[2]}" ]; then
-    port=$((10#${BASH_REMATCH[2]}))
-    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "invalid units"
+  if [ -n "${BASH_REMATCH[3]}" ]; then
+    port=$((10#${BASH_REMATCH[3]}))
+    # A leading zero names no real unit (the widget writes the plain number), so it is refused.
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] && [ "${BASH_REMATCH[3]}" = "$port" ] || die "invalid units"
   fi
   case "$seen" in *",$u,"*) die "invalid units" ;; esac
   seen="$seen$u,"

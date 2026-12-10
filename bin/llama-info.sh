@@ -1,12 +1,12 @@
 #!/usr/bin/bash
-# milos.llama helper: read-only status of up to four local llama-servers, printed as one small
+# Motri helper: read-only status of up to four local llama-servers, printed as one small
 # JSON object (schema v3).
 #
 # Usage: llama-info.sh <ports> [bar|props|full] [<units>]     (a fourth argument is refused)
 #   <ports>  comma-separated integers 1-65535, at most 4 after duplicates are dropped, e.g. 8080,9931
 #   <units>  optional port=unit pairs for servers that have a real systemd user unit file, e.g.
 #            9931=llama; a unit name must match ^llama[A-Za-z0-9_-]{0,59}$. A port not listed uses
-#            the widget's transient unit milos-llama-server-<port> (built here, not from input)
+#            the widget's transient unit motri-llama-server-<port> (built here, not from input)
 #   bar      per port: /health, /props (role and model name), then for a single-model server
 #            /metrics and /slots, for a router GET /models and, for each model whose status is
 #            "loaded", /slots and /metrics with ?model=<id>&autoload=false (cheap, polled by the bar)
@@ -283,7 +283,7 @@ for p in "${PORTS[@]}"; do
     UNIT_NAME[$p]=${UNITS[$p]}
     UNIT_KIND[$p]=service
   else
-    UNIT_NAME[$p]=milos-llama-server-$p
+    UNIT_NAME[$p]=motri-llama-server-$p
     UNIT_KIND[$p]=transient
   fi
   names+=("${UNIT_NAME[$p]}.service")

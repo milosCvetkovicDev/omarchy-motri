@@ -4,7 +4,7 @@ import Quickshell.Io
 import qs.Ui
 import "Model.js" as Model
 
-// Bar widget for local llama.cpp llama-servers (milos.llama), single-model and router mode.
+// Bar widget for local llama.cpp llama-servers (Motri), single-model and router mode.
 // Data comes only from bin/llama-info.sh, which caps, validates and re-shapes every response.
 // This file still treats that JSON as untrusted: a size-bounded read (no StdioCollector; the
 // budget counts UTF-16 characters, the helper's own caps count bytes), the schema check in
@@ -20,7 +20,7 @@ import "Model.js" as Model
 // while one runs is ignored. Both helpers start with a minimal environment (Model.helperEnv).
 BarWidget {
   id: root
-  moduleName: "milos.llama"
+  moduleName: "io.github.miloscvetkovicdev.motri"
 
   // Plugin folder on disk, for the helper scripts ("" when it is not a usable local path)
   readonly property string dir: Model.localPath(Qt.resolvedUrl(".").toString())
