@@ -1,2 +1,276 @@
-# omarchy-llama
-Omarchy shell plugin: bar widget and panel for local llama.cpp servers
+# llama.cpp bar widget (milos.llama)
+
+An Omarchy bar widget for local [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server`s
+on `127.0.0.1`, in single-model and router mode. Built for a Qwen4 server on port 8080
+(`~/.local/bin/qwen4-server`) and a router on port 9931 (`llama.service`) whose models load on
+request, but it reads any llama-server on the configured ports.
+
+## What it shows
+
+Bar: a brain icon plus, by priority, a generating model's name and live tokens/s, `switching`,
+`prompt` / `loading` / `starting`, the loaded model's name, or nothing but the icon while no model
+is in memory. `?` when the helper fails or a port answers but not as a llama-server. When two
+models hold GPU memory at once the label shows `+1` in the urgent color.
+Left click opens the panel, middle click opens the first ready server's web UI, right click
+refreshes. The tooltip has one line per server.
+
+Panel, one block per server:
+
+- state, build, the systemd unit and whether the listening process runs in it;
+- for a router: its models (the first 16) with their status and `load` or `unload` (the chip reads
+  `load · replaces qwen4` while another model holds the GPU);
+- for each loaded model: alias and file, context size, slots, reasoning levels, inputs, average
+  prompt and generation speed, token totals, running and waiting requests, peak context use
+  (needs `llama-server --metrics`; a server started with `--api-key` answers 401 to the data
+  endpoints, and the panel says so, because the widget sends no key);
+- start, stop, restart, logs, web UI.
+
+Below the servers: the endpoint of the selected model (`use` picks one) with copy buttons for the
+URL, an OpenAI env block, an Anthropic-compatible env block, a `curl` example and a TypeScript
+(`openai` SDK) example; the first NVIDIA GPU (VRAM, utilisation, temperature, power).
+
+Live tokens/s comes from `/slots`. Without it (`--no-slots`, an API key, or an answer over
+1 MiB) the bar shows `generating` from the metrics, or only `ready`, and never claims `idle`.
+
+## Settings
+
+Per widget in `~/.config/omarchy/shell.json`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `ports` | `8080,9931` | llama-server ports on 127.0.0.1: comma-separated integers 1-65535, at most 4, duplicates dropped; anything else is refused as a whole and the bar shows `?` |
+| `units` | `9931=llama` | `port=unit` pairs for servers that have their own systemd user unit file; a port not listed uses the widget's transient unit `milos-llama-server-<port>`. A mapped unit name must start with `llama` and match `^llama[A-Za-z0-9_-]{0,59}$` (at most 64 characters, no dots, no `@`, `.service` is added), so a typo cannot point start, stop or restart at an unrelated service such as `pipewire`; anything else is refused as a whole |
+| `pollSeconds` | `3` | bar refresh interval, 2-60 s (1.5 s while a request runs or a switch waits, 2 s while the panel is open, at least 10 s while nothing listens) |
+
+## Router mode
+
+A llama-server started without a model is a router: `/props` says `"role": "router"`, `GET /models`
+lists the models it can load, and `POST /models/load` / `/models/unload` load and unload one.
+A GET with `?model=<id>` makes the router load that model unless `autoload=false` is set.
+
+The widget therefore asks a router only for `/health`, `/props` and `/models`, and then, for each
+model the router reports as `loaded` (at most 4), `/slots`, `/metrics` and, while the panel is
+open, `/props`, each with `?model=<id>&autoload=false`. A model that is not loaded (unloaded,
+sleeping, loading, downloading, or a status the widget does not know) is never asked about, so
+polling never loads or wakes a model. Loads and unloads happen only on a click.
+
+The model list counts as known only when `GET /models` answered 200 with a `data` array
+(`modelsState` `ok`). `modelsTotal` is the number of entries the router reported, before the cap
+of 16 and before entries with an id outside the identifier rule are dropped, so a list the widget
+shows only in part is visible as `modelsTotal` larger than the list. A status outside the known
+set (`unloaded`, `loading`, `loaded`, `sleeping`, `downloading`, `incomplete`) is kept as
+`unknown`, never dropped.
+
+Sleeping (`--sleep-idle-seconds`): `/health`, `/props`, `/models` and `/metrics` do not wake a
+sleeping server, `/slots` does. A single-model server whose `/props` says it sleeps is therefore
+not asked for `/slots` in that poll. A server whose `/props` does not answer 200 with a JSON object
+has an unknown role (`role: null`, with `propsState` saying why): the helper then asks it for
+nothing else, because a router answers 400 to `/slots` and `/metrics` without a model.
+
+## Swap guard
+
+The GPU holds one model at a time. A model holds it when a single-model server is starting,
+loading or ready, or a router model is loaded, loading or sleeping (a sleeping model reloads on
+its next request, so a switch unloads it too).
+Loading or starting B while A holds it becomes an explicit switch (the chip says
+`load · replaces A` or `start · replaces A`):
+
+1. unload A (router) or stop A's unit (single-model server);
+2. wait until a poll shows A gone, at most 90 s; otherwise the switch stops with a visible
+   `switch failed`, and the panel lists the commands that already ran;
+3. plan again on that poll: if another model took the GPU meanwhile, or a port's state is not
+   known, the switch fails here and B is not started or loaded;
+4. load or start B.
+
+Each command also has 90 s to report back (the widget kills it after 85 s); a failed switch stays
+on the bar until it is dismissed in the panel.
+
+The guard fails closed. While any configured port's state is not fully known, every start and
+load is refused with a message: a port that timed out, was not asked (`skipped`, the helper's
+time budget ran out), answered with an error or not as llama-server, answered without saying
+whether it is a router, a router whose model list did not answer, is incomplete or has a model
+in an unknown status, a router still starting, a service port not seen this session that is
+starting, or a stopped server whose unit state could not be read or is still stopping. Such a port is shown as unknown, never as busy or as a second model.
+A click is also refused, and a fresh poll started, when the last status is older than two poll
+intervals.
+
+A switch lives only in the running widget. A plugin reload or shell restart in the middle of one
+drops it: a model already stopped or unloaded stays that way, the target is not started or
+loaded, and the panel does not remember or mention it afterwards. Check the panel and start the
+target by hand.
+
+It runs only on a click, one action at a time; a second click while one runs is ignored. A holder
+the widget cannot stop (a server started outside any known unit) blocks the switch with a message
+instead of being worked around. Starting a router loads nothing, so it needs no switch. The role
+of a port is known when it answers ready with a role now, when it is on the widget's transient
+unit (always a single-model server: the control script can only run the fixed qwen4 script
+there), or when a port mapped to a service unit in `units` answered with a role earlier in this
+session (the role seen last wins; ports no longer configured are forgotten). A service port that
+has not answered in this session has a guessed role: it is shown as a router, but no plan rests
+on the guess. Starting it is a plain start while nothing holds the GPU, and is refused while
+anything holds it; while its unit runs (active, activating, reloading) but the port does not
+answer yet, it counts as unknown and every start or load is refused until it answers. In
+practice: after a shell restart, a stopped router can be started from the widget only while
+nothing is loaded, until it has answered once. The start and load chips take their label
+(the plain verb, or the verb plus what it replaces) from the same plan the click runs.
+
+The panel's delegates read each server and model from the validated status object by index, never
+from a Repeater's `modelData`: that is a copy in which a nested array is no longer a JavaScript
+array, so a complete model list would be read as "did not answer".
+
+## Start and stop
+
+For a port with a `units` entry, start, stop, restart and logs use that unit
+(`systemctl --user start llama.service`, `journalctl --user -u llama.service`).
+
+Other ports use a transient unit: `start` runs `~/.local/bin/qwen4-server` as
+`milos-llama-server-<port>` (`systemd-run --user`, `Type=exec`), with the port in
+`LLAMA_ARG_PORT`, llama-server's own environment variable for `--port`. systemd owns the process
+tree, so stop reaches every child, there are no PID files, and the log is in the user journal:
+
+```sh
+journalctl --user -u milos-llama-server-8080 -f
+systemctl --user stop milos-llama-server-8080
+```
+
+A server that cannot be executed fails the start with a notification; one that exits with an
+error later (a missing model, out of GPU memory) shows as `failed` until the next start. A stop
+you ask for is never reported as a failure once systemd ran it. Stop and start first read the
+unit's state: when it cannot be read (no answer from the user manager within 3 s, or no state
+at all) the action fails with "Could not read the state of <unit>." instead of doing nothing and
+reporting success; only an `inactive` (or `failed`, which is reset) unit makes stop a no-op.
+
+The server script must take its port from `LLAMA_ARG_PORT` (or not set `--port` at all) and should
+bind 127.0.0.1. A server started any other way is shown, and the panel says which unit its
+listening process runs in (from `/proc/<pid>/cgroup`), but the widget only stops units it knows.
+
+## Request history (`bin/llama-report.sh`)
+
+The bar shows the present; `/metrics` holds only averages and restarts from zero with every
+process. The per-request history is in the systemd user journal, where llama-server logs the prompt
+time, the generation time, the token counts and `truncated` for every finished request. The report
+reads those lines (read-only, nothing is sent to a server and nothing is written):
+
+```bash
+bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh today
+bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh 7d
+bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh 24h json
+bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh 7d text milos-llama-server-8080,llama
+```
+
+One row per local day, unit and model: finished requests, generation tokens/s (median and the
+slowest 5 %, over requests that generated at least 10 tokens), prompt tokens/s (prompts of at
+least 100 new tokens), new prompt tokens per request (median and largest), the largest context in
+use, how many requests were truncated, and request duration (median and p95). Below the table:
+requests still open, `Failed with result` lines from systemd, and warning and error lines counted
+by level, tag and function (the message text is never copied).
+
+Limits: the rates are the ones the server printed; a router model is named by the router's
+`spawning server instance with name=` line and a single server by its model file, so a model that
+started before the period shows as `unknown`; a request that never reached its release line has no
+row; the history goes back as far as the journal does. The widget does not run this script.
+
+## Network, files and processes
+
+- Network: only `http://127.0.0.1:<port>` for the configured ports: `GET` `/health`, `/props`,
+  `/metrics`, `/slots`, `/models` as above, and `POST /models/load` / `/models/unload` with a
+  `{"model": "<id>"}` body on a click. Nothing leaves the machine. Loopback is not authentication:
+  when a server is down, any local program can take its port, and the web UI button and the copied
+  snippets would then point at it (its answers are still validated like any other). The `ports`
+  setting can name any loopback port, so the fixed GETs above can reach any local service; they
+  carry no body and follow no redirect, and only a 200 `{"status":"ok"}` on `/health` leads to the
+  others. A local service with a state-changing GET on those paths would be affected (none is
+  known).
+- Files written: none by the widget, which keeps its state in memory. While a started server runs,
+  systemd keeps the transient unit file in `$XDG_RUNTIME_DIR/systemd/transient/`.
+- Processes: `bin/llama-info.sh` per poll (`curl`, `jq`, one `systemctl --user show`, one
+  `ss -Hltnp`, and `nvidia-smi` only while the panel is open); `wl-copy` for the copy buttons;
+  `xdg-open` for the web UI; a terminal running `journalctl` for logs; `systemd-run`,
+  `systemctl --user` and `curl` for start, stop, load and unload.
+
+## Security
+
+Written to the Omarchy plugin marketplace rules (`SECURITY.md` of
+`omacom/omarchy-plugin-marketplace`, and the reviewers' checklist in
+`wbso-ai/omarchy-plugin-security-skill`):
+
+- every QML `Text` sets `textFormat: Text.PlainText`; strings for the host-rendered button text
+  and tooltip go through `Model.plain()` (no `<`, `>`, `&`, control or bidi characters, capped);
+- colors are theme roles (`Commons.Color`), no fixed hex values;
+- no `StdioCollector`: helper output is read in raw chunks with a budget of 256 Ki characters, and
+  overflow kills the helper and discards the data; an outer 25 s deadline (then SIGKILL 2 s later)
+  ends a stuck helper;
+- the helper caps every response at the producer (`curl --max-filesize` plus `head -c`; overflow
+  is a failure, with or without a Content-Length header), reads HTTP status codes instead of
+  folding them, shares one 10 s budget across all HTTP calls of a poll, started after the one
+  `systemctl` and the one `ss` call (3 s each at most) and timed on the monotonic `/proc/uptime`
+  clock (worst case about 21 s with `nvidia-smi`'s 4 s; a port not asked because the budget ran
+  out is reported as `skipped`, not as a timeout), uses absolute tool paths and a fixed `PATH`, ignores proxies,
+  allows `http` to loopback only, and re-shapes every value into a closed schema with jq (finite
+  numbers in range, short strings, allowlisted identifiers; model ids match
+  `^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$` and are URL-encoded in queries);
+- `ports` and `units` are validated in QML and again in both helpers (a mapped unit name must
+  start with `llama`, `^llama[A-Za-z0-9_-]{0,59}$`, so the widget cannot start, stop or restart
+  any other user service); model ids in QML and in the control helper, which builds the JSON body
+  with `jq --arg`; both helpers refuse extra arguments;
+- every command is an argv array; no shell strings, no `eval`, no values in arithmetic before
+  validation; `--` before data for `wl-copy`, `systemctl` and `curl`;
+- the status poll and every control action (start, stop, restart, load, unload) run their helper
+  from a cleared environment that keeps only `HOME`, `USER`, `LOGNAME`, `LANG`, `PATH`,
+  `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`, `DISPLAY` and
+  `XDG_CURRENT_DESKTOP` (what `systemctl --user` and `notify-send` need), so `BASH_ENV`, `ENV`
+  or `LD_PRELOAD` from the shell's environment never reach bash. The exception is the logs
+  action: it runs `llama-ctl.sh logs` through `Quickshell.execDetached` and inherits the shell's
+  full environment, because it opens a terminal;
+- no privilege, no `sudo`, no edits to `shell.json` or Hyprland config, no IPC handler.
+
+Known limit: a helper killed at its deadline leaves its own children (curl, jq, nvidia-smi) to
+finish on their own deadlines, at most about 4 s.
+
+## Tests
+
+Offline and dependency-free beyond the tools the widget uses:
+
+```sh
+bash ~/.config/omarchy/plugins/milos.llama/tests/run-tests.sh
+```
+
+A fake llama-server (`tests/fake-llama.py`) sends markup, wrong types, out-of-range numbers,
+oversized bodies with and without Content-Length, 401, 501, a non-llama 404, a `/props` that
+fails (500, not JSON, over 2 MiB), a sleeping server, slow answers, and router scenarios (a dozen
+models in every status, unknown and missing statuses, a list of 20, a model list that fails or
+is too large, an API key, refused loads, per-model answers slow enough to use up the time budget).
+It creates its request log before it reports its port and records every request; the suite
+asserts that each per-model GET carries `autoload=false`, that no model that is not loaded is
+asked about, that a sleeping server gets no `/slots`, that a port whose role is unknown gets
+nothing else, that a skipped port gets no request at all, and that load and unload send the
+expected body. A missing log fails every count, so a count of 0 cannot pass when the fake never
+started. Control tests run against the fake only, in an empty environment without a session bus;
+there, stop, start and restart must fail because the unit state cannot be read.
+`Model.js` (validation, state, swap guard and its wiring: plan, step exits, the re-plan before the
+last step, timeouts, failure text; bar text) runs under `qmltestrunner`; the QML audit is
+first checked against fixtures it must flag. Full mode also reads the real `nvidia-smi`, systemd
+unit state and listening sockets, read-only.
+
+`tests/look.sh` renders the bar in each demo state (`off`, `qwen4-idle`, `qwen4-generating`,
+`inkling-loading`, `inkling-idle`, `switching`, `two-models`, `helper-error`, `unknown-port`,
+`plan-blocked`, `switch-failed`; the tool renders the bar only, not the panel) to
+`/tmp/llama-v2-look/<state>.png` with `omarchy agent look plugin <dir> --set demo=<state>`; a demo
+widget starts no process and ignores clicks.
+
+## Removing
+
+```sh
+systemctl --user stop milos-llama-server-8080   # only if the widget started a server
+omarchy plugin remove milos.llama
+```
+
+`omarchy plugin remove` moves this folder (it has no `.git`) to
+`~/.config/omarchy/plugins/.milos.llama.bak.<UTC timestamp>`; delete that backup yourself when you
+no longer need it. Nothing else stays behind: systemd unloads the transient unit when it stops (a
+failed one stays listed until `systemctl --user reset-failed milos-llama-server-8080`); its log
+lines stay in the user journal until journald rotates them.
+
+## License
+
+MIT.

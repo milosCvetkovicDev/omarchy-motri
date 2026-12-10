@@ -1,0 +1,60 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    # 26.04, not 24.04: on 24.04 one Model.js formatting check (test_formatting) failed. The cause
+    # was not established; the check passes on this image and on the Qt 6.12 the plugin runs under.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          filter: tree:0
+
+      - name: Install the QML test runner and the helper's tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qt6-declarative-dev-tools qml6-module-qttest qml6-module-qtquick \
+            qml6-module-qtquick-window qml6-module-qtqml-workerscript qml6-module-qtqml-models \
+            jq curl iproute2 python3
+          test -x /usr/lib/qt6/bin/qmltestrunner
+
+      # tests/run-tests.sh first proves that `systemctl --user` works outside its sandbox, so the
+      # runner needs a user manager. Lingering starts one without a login session.
+      - name: Start a systemd user manager
+        run: |
+          sudo loginctl enable-linger "$USER"
+          uid=$(id -u)
+          for _ in $(seq 1 30); do
+            [ -S "/run/user/$uid/bus" ] && break
+            sleep 1
+          done
+          echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >> "$GITHUB_ENV"
+
+      - name: Check that manifest.json is valid JSON
+        run: jq -e . manifest.json > /dev/null
+
+      - name: Run the offline test suite
+        run: bash tests/run-tests.sh
+
+      # The suite prints only the FAIL lines of the QML run; this shows actual and expected values.
+      - name: Show the full QML test output after a failure
+        if: failure()
+        run: |
+          /usr/lib/qt6/bin/qmltestrunner --version || true
+          QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input tests/tst_model.qml || true

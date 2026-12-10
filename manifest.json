@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "id": "milos.llama",
+  "name": "llama.cpp",
+  "version": "2.0.0",
+  "author": "Milos",
+  "license": "MIT",
+  "description": "Local llama.cpp llama-servers in the bar, single-model and router mode: models, state, live tokens/s, context, GPU memory, load/unload/switch with a one-model swap guard, copy-ready OpenAI and Anthropic endpoint snippets, logs and start/stop.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "llama.cpp",
+    "description": "Status of local llama-servers on 127.0.0.1 with model switching and developer shortcuts.",
+    "category": "System",
+    "aliases": ["llama", "llamacpp", "llm", "qwen", "inkling"],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "ports": "8080,9931",
+      "units": "9931=llama",
+      "pollSeconds": 3
+    },
+    "schema": [
+      {
+        "key": "ports",
+        "type": "string",
+        "label": "llama-server ports on 127.0.0.1",
+        "description": "Comma-separated, at most 4, e.g. 8080,9931. Anything else is refused as a whole.",
+        "defaultValue": "8080,9931"
+      },
+      {
+        "key": "units",
+        "type": "string",
+        "label": "systemd user units per port",
+        "description": "port=unit pairs for servers with their own unit file, e.g. 9931=llama. A unit name must start with llama (^llama[A-Za-z0-9_-]{0,59}$); any other name refuses the whole setting. Other ports use the widget's unit milos-llama-server-<port>. A mapped port's role is known only once it has answered this session; until then a start is refused while another model is loaded.",
+        "defaultValue": "9931=llama"
+      },
+      {
+        "key": "pollSeconds",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "description": "How often the bar asks the servers for their state. Faster while a request runs or a switch waits.",
+        "min": 2,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 3
+      }
+    ]
+  }
+}
