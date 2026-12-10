@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="t d">
+  <title id="t">llama.cpp bar widget</title>
+  <desc id="d">A llama looks out of a status bar. Its long neck is a level meter.</desc>
+
+  <!-- tile -->
+  <rect width="256" height="256" rx="56" fill="#1a1b26"/>
+
+  <!-- neck: a four-step level meter, the top step is the busy one -->
+  <rect x="112" y="175" width="44" height="15" rx="6" fill="#9ece6a"/>
+  <rect x="112" y="155" width="44" height="15" rx="6" fill="#9ece6a"/>
+  <rect x="112" y="135" width="44" height="15" rx="6" fill="#9ece6a"/>
+  <rect x="112" y="115" width="44" height="15" rx="6" fill="#e0af68"/>
+
+  <!-- ears, tips leaning towards each other -->
+  <path d="M108 70 C100 50 106 34 120 26 C126 40 126 56 124 70 Z" fill="#c0caf5"/>
+  <path d="M146 70 C144 56 144 40 150 26 C164 34 170 50 162 70 Z" fill="#c0caf5"/>
+  <path d="M113 66 C108 52 112 42 118 36 C121 46 121 56 120 66 Z" fill="#bb9af7"/>
+  <path d="M150 66 C149 56 149 46 152 36 C158 42 162 52 157 66 Z" fill="#bb9af7"/>
+
+  <!-- head, snout and a tuft of wool between the ears -->
+  <rect x="100" y="58" width="70" height="52" rx="22" fill="#c0caf5"/>
+  <rect x="144" y="78" width="66" height="32" rx="16" fill="#c0caf5"/>
+  <circle cx="124" cy="58" r="9" fill="#c0caf5"/>
+  <circle cx="135" cy="53" r="10" fill="#c0caf5"/>
+  <circle cx="146" cy="58" r="9" fill="#c0caf5"/>
+
+  <!-- eye: a terminal cursor -->
+  <rect x="140" y="72" width="9" height="15" rx="2" fill="#1a1b26"/>
+
+  <!-- nostril and mouth -->
+  <circle cx="199" cy="89" r="3" fill="#1a1b26"/>
+  <path d="M184 101 H203" stroke="#1a1b26" stroke-width="3" stroke-linecap="round" fill="none"/>
+
+  <!-- the bar: workspace dots on the left, a tokens-per-second trace on the right -->
+  <rect x="28" y="196" width="200" height="30" rx="15" fill="#24283b"/>
+  <circle cx="52" cy="211" r="5" fill="#7aa2f7"/>
+  <circle cx="70" cy="211" r="4" fill="#414868"/>
+  <circle cx="88" cy="211" r="4" fill="#414868"/>
+  <path d="M168 216 L178 208 L188 213 L198 203 L208 209 L216 205" stroke="#7dcfff" stroke-width="3"
+        stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>

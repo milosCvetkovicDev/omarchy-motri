@@ -1,9 +1,65 @@
-# llama.cpp bar widget (milos.llama)
+<p align="center">
+  <img src="assets/logo.svg" width="140" alt="A llama looks out of a status bar; its neck is a level meter">
+</p>
 
-An Omarchy bar widget for local [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server`s
-on `127.0.0.1`, in single-model and router mode. Built for a Qwen4 server on port 8080
-(`~/.local/bin/qwen4-server`) and a router on port 9931 (`llama.service`) whose models load on
-request, but it reads any llama-server on the configured ports.
+<h1 align="center">llama.cpp for the Omarchy bar</h1>
+
+<p align="center">
+  See what your local <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a> servers are doing, from the bar:<br>
+  the loaded model, live tokens per second, and a panel to load, unload, start and stop them.
+</p>
+
+`milos.llama` is an Omarchy shell plugin: a bar widget and a panel for `llama-server` on
+`127.0.0.1`, in single-model and router mode. It asks loopback ports only, sends no API key and
+needs no root.
+
+- **In the bar:** the generating model and its tokens/s, or what is loading, or the loaded model's
+  name; the other states are under [What it shows](#what-it-shows).
+- **In the panel:** every server with its models, context size, slots and speeds; `load` and
+  `unload` for a router; start, stop, restart and logs; copy-ready endpoint snippets; the first
+  NVIDIA GPU.
+- **A swap guard** for a GPU that holds one model at a time: loading a second model becomes an
+  explicit switch. See [Swap guard](#swap-guard).
+- **A request history** read from the journal. See
+  [Request history](#request-history-binllama-reportsh).
+
+The default ports are 8080 and 9931, and the widget reads whichever `llama-server` answers there,
+single-model or router. Port 9931 is mapped to the user unit `llama.service`. A port without a unit
+is started through a transient unit that runs `~/.local/bin/qwen4-server`; see
+[Start and stop](#start-and-stop). [Settings](#settings) changes the ports and the unit mapping.
+
+## Requirements
+
+- Omarchy with shell plugins (the `omarchy plugin` commands).
+- A llama.cpp `llama-server` on a loopback port. `--metrics` adds the speeds and token totals;
+  without `/slots` the bar cannot show live tokens/s.
+- At these paths: `/usr/bin/bash`, `curl`, `jq`, `ss`, `systemctl`, `systemd-run`, `journalctl`,
+  `timeout`, `head` and `cat` (all under `/usr/bin`).
+- Optional, also under `/usr/bin`: `nvidia-smi` for the GPU row, `wl-copy` for the copy buttons, `xdg-open` for the web
+  UI, `notify-send`, and a terminal for the logs (`xdg-terminal-exec`, or ghostty, alacritty, kitty
+  or foot).
+
+## Install
+
+```sh
+omarchy plugin add https://github.com/milosCvetkovicDev/omarchy-llama.git --enable
+```
+
+Omarchy clones the repository into `~/.config/omarchy/plugins/milos.llama`. `--enable` asks which
+bar section the widget goes to (it preselects `right`). Without `--enable`, `omarchy plugin add`
+asks whether to enable the plugin; if you say no, turn it on later with
+`omarchy plugin enable milos.llama`.
+
+A plugin runs unsandboxed inside the shell, so read the code before you enable one.
+[SECURITY.md](SECURITY.md) says what this one can do and how to report a problem.
+
+## Update
+
+```sh
+omarchy plugin update milos.llama
+```
+
+It shows the incoming diff and asks before it applies it.
 
 ## What it shows
 
@@ -265,12 +321,18 @@ systemctl --user stop milos-llama-server-8080   # only if the widget started a s
 omarchy plugin remove milos.llama
 ```
 
-`omarchy plugin remove` moves this folder (it has no `.git`) to
-`~/.config/omarchy/plugins/.milos.llama.bak.<UTC timestamp>`; delete that backup yourself when you
-no longer need it. Nothing else stays behind: systemd unloads the transient unit when it stops (a
+`omarchy plugin remove` deletes the plugin folder when it is a git checkout, which is what
+`omarchy plugin add` makes. A linked folder is only unlinked. A folder without a `.git` directory
+(a hand-made copy) is moved to `~/.config/omarchy/plugins/.milos.llama.bak.<UTC timestamp>`
+instead; delete that backup yourself when you no longer need it. Nothing else stays behind: systemd unloads the transient unit when it stops (a
 failed one stays listed until `systemctl --user reset-failed milos-llama-server-8080`); its log
 lines stay in the user journal until journald rotates them.
 
+## Issues and security
+
+Bugs, ideas and questions are welcome as issues. For a vulnerability, follow
+[SECURITY.md](SECURITY.md) and keep the details out of public issues.
+
 ## License
 
-MIT.
+MIT. See [LICENSE](LICENSE).
