@@ -1,0 +1,18 @@
+name: Idea or request
+description: Something the widget or the panel should show or do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you would like
+      description: What you want to see or do, and what you do today instead.
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Your setup
+      description: Single server or router, how many models, anything unusual.
+    validations:
+      required: false

@@ -1,0 +1,50 @@
+name: Bug report
+description: Something in the widget or the panel does not work as the README says
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a security problem, please use the private report form (see SECURITY.md), not this issue.
+        Remove API keys, host names and anything personal from the output you paste.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you saw instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: false
+  - type: input
+    id: commit
+    attributes:
+      label: Plugin version or commit
+      description: The "version" in manifest.json, or the commit of the installed copy.
+    validations:
+      required: false
+  - type: input
+    id: omarchy
+    attributes:
+      label: Omarchy version
+    validations:
+      required: false
+  - type: input
+    id: llama
+    attributes:
+      label: llama.cpp build and mode
+      description: For example "b12977, router" or "b12977, single server".
+    validations:
+      required: false
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: For example what `bash ~/.config/omarchy/plugins/milos.llama/bin/llama-info.sh 8080,9931 full 9931=llama` prints (use your own ports and units). Shown as plain text.
+      render: text
+    validations:
+      required: false
