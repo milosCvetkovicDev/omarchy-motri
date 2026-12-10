@@ -1,7 +1,8 @@
 #!/usr/bin/bash
 # milos.llama helper: control one local llama-server.
 #
-# Usage: llama-ctl.sh start|stop|restart|logs <port> [<unit>]
+# Usage: llama-ctl.sh start|restart <port> [<unit>|<program>]
+#        llama-ctl.sh stop|logs <port> [<unit>]
 #        llama-ctl.sh load|unload <port> <model>
 #
 # start|stop|restart|logs act on a systemd user unit:
@@ -9,19 +10,22 @@
 #   the router's llama.service): `systemctl --user start|stop|restart <unit>.service`, and logs
 #   follow that unit;
 # - without it: the transient unit milos-llama-server-<port>, which `start` creates with
-#   systemd-run around the fixed SERVER script below, passing the port as LLAMA_ARG_PORT
-#   (llama-server's own environment variable for --port). systemd owns the process tree: no PID
-#   files, stop reaches every child, the log is in the user journal. Type=exec makes a missing
-#   server fail the start; without --collect a server that exits with an error stays "failed"
-#   until the next start resets it.
+#   systemd-run around <program> (the widget's `serverProgram` setting; without one, start and
+#   restart fail), passing the port as LLAMA_ARG_PORT (llama-server's own environment variable
+#   for --port). The program is checked before anything else runs (check_program) and systemd-run
+#   gets its resolved path. systemd owns the process tree: no PID files, stop reaches every child,
+#   the log is in the user journal. Type=exec makes a server that cannot be executed fail the
+#   start; without --collect a server that exits with an error stays "failed" until the next
+#   start resets it.
 # load|unload ask a llama-server in router mode on http://127.0.0.1:<port> to load or unload one
 # model (POST /models/load or /models/unload, JSON body built by jq). They never start a process.
 #
 # Every argument is validated before anything runs: the port is an integer 1-65535, a unit name
 # matches ^llama[A-Za-z0-9_-]{0,59}$ (it must start with "llama": no other user service can be
-# named; no dots, no @, no path), a model id matches the same identifier rule as llama-info.sh,
-# and extra arguments are refused (exit 2). The transient name milos-llama-server-<port> is built
-# here from the validated port.
+# named; no dots, no @, no path), a program (start and restart only) is "/" or "~/" plus
+# [A-Za-z0-9._/+-] with no empty, . or .. segment and at most 256 characters, a model id matches
+# the same identifier rule as llama-info.sh, and extra arguments are refused (exit 2). The
+# transient name milos-llama-server-<port> is built here from the validated port.
 # stop and start read the unit's ActiveState first; a state that cannot be read (no output, a
 # timeout, the user manager unreachable) is a failure, never a no-op success. Only "inactive"
 # (and "failed", which is reset) makes stop a successful no-op.
@@ -33,14 +37,28 @@ set -uo pipefail
 export LC_ALL=C
 export PATH=/usr/bin
 
-readonly SERVER="$HOME/.local/bin/qwen4-server"
 readonly HERE=${BASH_SOURCE[0]%/*}
 readonly UNIT_RE='^llama[A-Za-z0-9_-]{0,59}$'
 readonly IDENT_RE='^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$'
+readonly PROG_RE='^(~/|/)[A-Za-z0-9._/+-]+$'
+readonly REAL_RE='^/[A-Za-z0-9._/+-]*$'
+PROG=""      # the serverProgram argument as given (start and restart without a unit)
+SERVER=""    # the checked, resolved program that systemd-run runs (check_program)
 
 usage() {
-  echo "usage: llama-ctl.sh start|stop|restart|logs <port> [<unit>] | load|unload <port> <model>" >&2
+  echo "usage: llama-ctl.sh start|restart <port> [<unit>|<program>] | stop|logs <port> [<unit>] |" \
+    "load|unload <port> <model>" >&2
   exit 2
+}
+
+# prog_ok <arg>: the serverProgram rule of Model.parseProgram: "/" or "~/", allowlisted
+# characters, no empty, . or .. segment, at most 256 characters
+prog_ok() {
+  local rest
+  [ "${#1}" -le 256 ] && [[ $1 =~ $PROG_RE ]] || return 1
+  case $1 in "~/"*) rest=${1#\~/} ;; *) rest=${1#/} ;; esac
+  case /$rest/ in *//* | */./* | */../*) return 1 ;; esac
+  return 0
 }
 
 [ "$#" -ge 2 ] && [ "$#" -le 3 ] || usage
@@ -54,10 +72,14 @@ port=$((10#$port))
 
 case $action in
   start | stop | restart | logs)
-    if [ "$#" -eq 3 ]; then
-      [[ $arg =~ $UNIT_RE ]] || usage
+    if [ "$#" -eq 3 ] && [[ $arg =~ $UNIT_RE ]]; then
       UNIT="$arg.service"
       TRANSIENT=0
+    elif [ "$#" -eq 3 ]; then
+      { [ "$action" = start ] || [ "$action" = restart ]; } && prog_ok "$arg" || usage
+      PROG=$arg
+      UNIT="milos-llama-server-$port.service"
+      TRANSIENT=1
     else
       UNIT="milos-llama-server-$port.service"
       TRANSIENT=1
@@ -74,6 +96,72 @@ notify() {
   printf 'llama-ctl: %s\n' "$1" >&2
   [ "${LLAMA_CTL_QUIET:-}" = 1 ] && return 0
   /usr/bin/notify-send -a "llama.cpp" "llama.cpp" "$1"
+}
+
+# safe_owner <path>: status 0 when the path is owned by this user or root and its mode lets
+# neither group nor others write (a POSIX ACL that grants a write shows in the group bits as its
+# mask, so it is refused too)
+safe_owner() {
+  local st
+  st=$(/usr/bin/timeout -k 1 3 /usr/bin/stat -c '%u %a' -- "$1" 2>/dev/null) || return 1
+  # %a drops leading zeros (0055 prints as 55)
+  [[ $st =~ ^([0-9]+)\ ([0-7]{1,4})$ ]] || return 1
+  { [ "${BASH_REMATCH[1]}" = "$EUID" ] || [ "${BASH_REMATCH[1]}" = 0 ]; } || return 1
+  [ $((8#${BASH_REMATCH[2]} & 8#022)) -eq 0 ]
+}
+
+# check_program: SERVER = the resolved serverProgram, after the checks below; status 1 (after
+# telling the user) when there is none or it fails one. Runs before the state read and before a
+# restart's stop. Every symlink is resolved and the result is what systemd-run runs, so the file
+# and every folder above it are the ones checked; as only this user or root can change them, the
+# time between this check and the start gives no one else a way in.
+check_program() {
+  local p=$PROG real d
+  if [ -z "$p" ]; then
+    notify "No server program is set for port $port (the serverProgram setting)."
+    return 1
+  fi
+  if [ "${p:0:2}" = "~/" ]; then
+    [[ ${HOME:-} =~ ^/ ]] || { notify "HOME is not an absolute path, so ~/ cannot be used."; return 1; }
+    p=${HOME%/}/${p:2}
+  fi
+  # realpath and stat have a deadline (a stalled mount); every path a message prints is at most
+  # 512 characters of the allowlist
+  if ! real=$(/usr/bin/timeout -k 1 3 /usr/bin/realpath -e -- "$p" 2>/dev/null) || [ -z "$real" ]; then
+    if [[ $p =~ $REAL_RE ]] && [ "${#p}" -le 512 ]; then
+      notify "Server program not found, or a folder on its path cannot be read: $p"
+    else
+      notify "Server program not found, or a folder on its path cannot be read."
+    fi
+    return 1
+  fi
+  if ! [[ $real =~ $REAL_RE ]]; then
+    notify "Server program path has characters outside [A-Za-z0-9._/+-]."
+    return 1
+  fi
+  if [ "${#real}" -gt 512 ]; then
+    notify "Server program path is longer than 512 characters."
+    return 1
+  fi
+  if [ ! -f "$real" ] || [ ! -x "$real" ]; then
+    notify "Server program is not an executable file: $real"
+    return 1
+  fi
+  if ! safe_owner "$real"; then
+    notify "Server program must be owned by you or root and not writable by group or others: $real"
+    return 1
+  fi
+  d=$real
+  while [ "$d" != / ]; do
+    d=${d%/*}
+    [ -z "$d" ] && d=/
+    if ! safe_owner "$d"; then
+      notify "A folder above the server program must be owned by you or root and not writable by group or others: $d"
+      return 1
+    fi
+  done
+  SERVER=$real
+  return 0
 }
 
 # read_state: STATE = the unit's ActiveState; status 1 (after telling the user) when it cannot be
@@ -106,10 +194,7 @@ start() {
     fi
     return 0
   fi
-  if [ ! -x "$SERVER" ]; then
-    notify "Server script not found: ~/.local/bin/qwen4-server"
-    return 1
-  fi
+  [ -n "$SERVER" ] || check_program || return 1
   read_state || return 1
   case $STATE in
     active | activating | reloading | refreshing) return 0 ;;
@@ -172,7 +257,11 @@ model() {
 case $action in
   start) start ;;
   stop) stop ;;
-  restart) stop && start ;;
+  restart)
+    # a restart that could not start again stops nothing
+    if [ "$TRANSIENT" = 1 ]; then check_program || exit 1; fi
+    stop && start
+    ;;
   load) model load ;;
   unload) model unload ;;
   logs)

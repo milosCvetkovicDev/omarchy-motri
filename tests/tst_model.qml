@@ -106,6 +106,63 @@ TestCase {
     compare(Model.validateServer({ port: 9931, unit: "llama", unitKind: "service" }).unitKind, "service")
   }
 
+  // serverProgram (owner pick 2026-12-10): one program for every port without a unit, empty by
+  // default; an absolute or ~/ path from [A-Za-z0-9._/+-], no empty, . or .. segment, at most 256
+  // characters, no arguments. The helper repeats this and checks the file itself.
+  function test_parse_program() {
+    compare(Model.parseProgram(""), { program: "", error: "" })
+    compare(Model.parseProgram(undefined), { program: "", error: "" })
+    compare(Model.parseProgram("   "), { program: "", error: "" })
+    compare(Model.parseProgram("~/.local/bin/llama-start"), { program: "~/.local/bin/llama-start", error: "" })
+    compare(Model.parseProgram(" /usr/bin/llama-server "), { program: "/usr/bin/llama-server", error: "" })
+    compare(Model.parseProgram("/opt/x_y/run+1.sh").error, "")
+    compare(Model.parseProgram("/" + "x".repeat(255)).error, "")
+    var bad = ["relative/x", "x", "~", "~/", "/", "~user/x", "/a/../b", "/a/./b", "/a//b", "/a/", "~/a/..",
+               "/a b", "/a;id", "/a$x", "/a\nb", "/a<b>", "$HOME/x", "/a,b", "/usr/bin/x --port 1",
+               "/" + "x".repeat(256), null, 42, {}, ["/usr/bin/x"], "/ａ"]
+    for (var i = 0; i < bad.length; i++) {
+      var r = Model.parseProgram(bad[i])
+      compare(r.error, "invalid serverProgram", "refused: " + String(bad[i]))
+      compare(r.program, "")
+    }
+  }
+
+  // The helper's arguments after the script path: a program goes only to start and restart of a
+  // port without a unit; null when there is nothing to start
+  function test_ctl_args() {
+    var units = Model.parseUnits("9941=llama").map
+    var prog = "/usr/bin/llama-start"
+    compare(Model.ctlArgs("start", 9940, "", units, prog), ["start", "9940", prog])
+    compare(Model.ctlArgs("restart", 9940, "", units, "~/a"), ["restart", "9940", "~/a"])
+    compare(Model.ctlArgs("stop", 9940, "", units, prog), ["stop", "9940"])
+    compare(Model.ctlArgs("logs", 9940, "", units, prog), ["logs", "9940"])
+    compare(Model.ctlArgs("start", 9941, "", units, prog), ["start", "9941", "llama"])
+    compare(Model.ctlArgs("restart", 9941, "", units, prog), ["restart", "9941", "llama"])
+    compare(Model.ctlArgs("stop", 9941, "", units, prog), ["stop", "9941", "llama"])
+    compare(Model.ctlArgs("load", 9941, "m1", units, prog), ["load", "9941", "m1"])
+    compare(Model.ctlArgs("unload", 9940, "m1", units, ""), ["unload", "9940", "m1"])
+    compare(Model.ctlArgs("start", 9940, "", units, ""), null)
+    compare(Model.ctlArgs("restart", 9940, "", units, ""), null)
+    compare(Model.ctlArgs("stop", 9940, "", units, ""), ["stop", "9940"])
+    compare(Model.ctlArgs("start", 9941, "", units, ""), ["start", "9941", "llama"])
+    // a value that is not a valid program never reaches the argv
+    compare(Model.ctlArgs("start", 9940, "", units, "/a;id"), null)
+  }
+
+  function test_program_missing() {
+    var units = Model.parseUnits("9941=llama").map
+    compare(Model.programMissing(9940, units, ""), true)
+    compare(Model.programMissing(9940, units, "/usr/bin/llama-start"), false)
+    compare(Model.programMissing(9941, units, ""), false)
+  }
+
+  // Review R2-7: a failure text that already ends with a period gets no second one
+  function test_failure_text_one_period() {
+    var t = Model.failureText({ failed: Model.NO_PROGRAM, ran: 0, steps: [] })
+    compare(t.indexOf(".."), -1, t)
+    compare(t.indexOf("Switch failed: No server program"), 0, t)
+  }
+
   // ---- validate(): closed schema over the helper's JSON ----
   function test_validate_rejects_non_objects() {
     compare(Model.validate(null).error, "unreadable helper output")
@@ -956,7 +1013,19 @@ TestCase {
     compare(Model.restartBlocked(own, 9931, {}, 100000, 50000, 10000), stale, "old status")
     compare(Model.restartBlocked(own, 9931, {}, 100000, 0, 10000), stale, "no full answer yet")
     compare(Model.restartBlocked(own, 9931, {}, 100000, 95000, 10000), "", "fresh status")
-    compare(Model.restartBlocked(held, 8080, {}, 100000, 50000, 10000), "", "a single server needs no fresh status")
+    // PR 6 code review CR-1: a transient unit's restart runs the current serverProgram, which may
+    // start another model or a router, so it is decided like a router's (fresh status included)
+    compare(Model.restartBlocked(held, 8080, {}, 100000, 50000, 10000), stale, "a transient restart needs a fresh status")
+  }
+
+  function test_restart_blocked_transient() {
+    var other = Model.validate(raw([single(9942), router(9943, [m("inkling-mini", "loaded")])]))
+    var why = Model.restartBlocked(other, 9942, {})
+    verify(why.indexOf("port 9943") >= 0 && why.indexOf("serverProgram") >= 0
+           && why.indexOf("Nothing was changed") >= 0, why)
+    var alone = Model.validate(raw([single(9942), router(9943, [m("inkling-mini", "unloaded")])]))
+    compare(Model.restartBlocked(alone, 9942, {}), "", "nothing else holds the GPU")
+    compare(Model.restartBlocked(alone, 9942, {}, 100000, 95000, 10000), "", "fresh status")
   }
 
   // Review finding 6 (2026-12-10): only a full answer carries a GPU sample; any other answer clears

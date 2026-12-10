@@ -14,6 +14,8 @@ var MAX_MODELS = 16
 // A step's command must report back, and a release step (unload or stop) must show in a poll,
 // within this
 var SWAP_TIMEOUT_MS = 90000
+// Shown when a port without a unit has nothing to start it with (no or no valid serverProgram)
+var NO_PROGRAM = "No server program: set serverProgram to start a port without a unit."
 
 // "skipped": the helper did not ask this port (its shared time budget ran out)
 var SERVER = ["ready", "loading", "foreign", "off", "timeout", "skipped", "error"]
@@ -34,6 +36,8 @@ var IDENT = /^[A-Za-z0-9][A-Za-z0-9._:\/+-]{0,127}$/
 // Unit names from the `units` setting, the same rule as the helpers: they must start with
 // "llama" (no other user service can be aimed at), no dots, no @, no path (".service" is added)
 var UNIT_NAME = /^llama[A-Za-z0-9_-]{0,59}$/
+// serverProgram: "/" or "~/", then allowlisted characters only (segments are checked apart)
+var PROGRAM = /^(~\/|\/)[A-Za-z0-9._\/+-]+$/
 // Unit names read from a process's cgroup (display only)
 var OWNER_NAME = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$/
 var BUILD = /^[A-Za-z0-9._-]{1,64}$/
@@ -140,6 +144,44 @@ function unitFor(port, map) {
   var k = String(port)
   if (map && has(map, k) && UNIT_NAME.test(map[k])) return { name: map[k], kind: "service" }
   return { name: "milos-llama-server-" + port, kind: "transient" }
+}
+
+// serverProgram: the one program a start runs for a port without a unit (owner pick 2026-12-10).
+// "" (the default) means none: such a port offers no start. Otherwise an absolute or ~/ path from
+// [A-Za-z0-9._/+-], no empty, . or .. segment, at most 256 characters, and no arguments (the port
+// reaches the program in LLAMA_ARG_PORT). llama-ctl.sh repeats this check and then checks the file
+// itself (resolved, executable, owned by the user or root, nothing on its path writable by others).
+function parseProgram(x) {
+  var bad = { program: "", error: "invalid serverProgram" }
+  if (x === undefined || x === "") return { program: "", error: "" }
+  if (typeof x !== "string" || x.length > 512) return bad
+  var t = x.trim()
+  if (t === "") return { program: "", error: "" }
+  if (t.length > 256 || !PROGRAM.test(t)) return bad
+  var rest = t.charAt(0) === "~" ? t.slice(2) : t.slice(1)
+  var segs = rest.split("/")
+  for (var i = 0; i < segs.length; i++)
+    if (segs[i] === "" || segs[i] === "." || segs[i] === "..") return bad
+  return { program: t, error: "" }
+}
+
+// The helper's arguments after its path. A unit goes to start, stop, restart and logs of a mapped
+// port; the program only to start and restart of a port without one. null: nothing to start.
+function ctlArgs(action, port, model, unitsMap, program) {
+  var argv = [action, String(port)]
+  if (action === "load" || action === "unload") return argv.concat([model])
+  var u = unitFor(port, unitsMap)
+  if (u.kind === "service") return argv.concat([u.name])
+  if (action !== "start" && action !== "restart") return argv
+  var p = parseProgram(program)
+  return p.error === "" && p.program !== "" ? argv.concat([p.program]) : null
+}
+
+// A port without a unit and no serverProgram: nothing to start or restart it with
+function programMissing(port, unitsMap, program) {
+  if (unitFor(port, unitsMap).kind === "service") return false
+  var p = parseProgram(program)
+  return p.error !== "" || p.program === ""
 }
 
 // ---- helper output ----
@@ -335,9 +377,10 @@ function modelState(m) {
 }
 
 // The role of a port: the one it reports now; for a port that does not report one, a transient
-// unit is a single server by construction (llama-ctl.sh can only run the fixed server script
-// there), and a mapped service unit keeps the role seen this session, else is GUESSED to be a
-// router. The guess is for display only: no plan decision rests on it (see roleKnown).
+// unit is taken as a single server (serverProgram may start a router there, but no plan rests on
+// that: plan() releases the GPU before any start, and restartBlocked() decides a transient
+// restart like a router's), and a mapped service unit keeps the role seen this session, else is
+// GUESSED to be a router. The guess is for display only: no plan decision rests on it (see roleKnown).
 // hints: {"<port>": "router"|"single"} from updateRoles()
 function roleFor(s, hints) {
   if (!s) return "single"
@@ -349,7 +392,8 @@ function roleFor(s, hints) {
 }
 
 // Is roleFor() known rather than guessed? Known: the port answers ready with a role now, its
-// unit is transient, or it answered with a role earlier in this session (a hint). (N-01)
+// unit is transient (taken as single, see roleFor), or it answered with a role earlier in this
+// session (a hint). (N-01)
 function roleKnown(s, hints) {
   if (!s) return false
   if (s.server === "ready" && s.role) return true
@@ -579,12 +623,15 @@ function plan(info, target, hints) {
 // the model it already holds. A router's restart may load the models its preset marks
 // load-on-startup (see plan()), so it waits until nothing on another port holds the GPU and every
 // other port's state is known. Its own models go down with it, so they do not count. Given `now`,
-// a router's restart is decided on a fresh status only, as startSwap() decides a start.
+// a router's restart is decided on a fresh status only, as startSwap() decides a start. A
+// transient unit's restart is decided the same way: it runs the current serverProgram, which may
+// not be the program that started the server, so it may load another model or start a router.
 function restartBlocked(info, port, hints, now, infoAt, maxAgeMs) {
   if (!info || info.error || !Array.isArray(info.servers)) return "no status yet"
   var srv = serverOf(info, port)
   if (!srv) return "invalid target"
-  if (roleFor(srv, hints) !== "router") return ""
+  var transient = srv.unitKind !== "service"
+  if (!transient && roleFor(srv, hints) !== "router") return ""
   if (now !== undefined && (typeof infoAt !== "number" || !(infoAt > 0) || now - infoAt > maxAgeMs))
     return "The status is not fresh; checking again. Click once more in a moment."
   var unknown = unknownPorts(info, hints).filter(function(u) { return u.port !== srv.port })
@@ -595,7 +642,9 @@ function restartBlocked(info, port, hints, now, infoAt, maxAgeMs) {
   if (hs.length === 0) return ""
   var h0 = hs[0]
   return (h0.kind === "router" ? "Unload " : "Stop ") + (h0.name || "the server") + " on port " + h0.port
-    + " first: restarting the router on port " + srv.port + " may load its startup models."
+    + (transient
+      ? " first: restarting port " + srv.port + " runs the current serverProgram, which may load another model."
+      : " first: restarting the router on port " + srv.port + " may load its startup models.")
     + " Nothing was changed."
 }
 
@@ -731,7 +780,7 @@ function swapTick(swap, info, hints, now, timeoutMs) {
 function failureText(swap) {
   if (!isObject(swap) || !swap.failed) return ""
   var ran = typeof swap.ran === "number" && swap.ran > 0 && Array.isArray(swap.steps) ? swap.steps.slice(0, swap.ran) : []
-  return "Switch failed: " + swap.failed + "."
+  return "Switch failed: " + String(swap.failed).replace(/\.$/, "") + "."
     + (ran.length ? " Already done: " + ran.map(stepLabel).join(", ") + "." : " Nothing else was changed.")
 }
 

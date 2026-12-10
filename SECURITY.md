@@ -39,8 +39,9 @@ Bugs, ideas and questions that are not security problems are welcome as normal i
 ## In scope
 
 - Text from a llama.cpp server, the journal or the settings that the shell renders as markup.
-- A way to make a helper script run a command it was not written to run, or send a request to a
-  host other than loopback.
+- A way to make a helper script run a command it was not written to run (a program other than the
+  `serverProgram` you set, or one that fails the checks the README lists under "Start and stop"),
+  or send a request to a host other than loopback.
 - A way to start, stop or restart a user service that the README says the plugin cannot touch.
 - A way to make a helper run past the deadline and the read budget the README states, and so stall
   the shell.

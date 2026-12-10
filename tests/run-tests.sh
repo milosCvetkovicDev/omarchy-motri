@@ -53,9 +53,9 @@ cleanup() {
     "$tmp/term/log"
   /usr/bin/rmdir -- "$tmp/term" 2>/dev/null
   /usr/bin/rmdir -- "$tmp"
-  /usr/bin/rm -f -- "$sbhome/.local/bin/qwen4-server"
-  /usr/bin/rmdir -- "$sbhome/.local/bin" 2>/dev/null
-  /usr/bin/rmdir -- "$sbhome/.local" 2>/dev/null
+  /usr/bin/rm -f -- "$sbhome/prog/ok" "$sbhome/prog/noexec" "$sbhome/prog/groupw" "$sbhome/prog/a b" \
+    "$sbhome/prog/link" "$sbhome/prog/spaced"
+  /usr/bin/rmdir -- "$sbhome/prog" 2>/dev/null
   /usr/bin/rmdir -- "$sbhome"
 }
 trap cleanup EXIT
@@ -473,8 +473,8 @@ check "info: a 64-character unit name starting with llama is accepted" \
 #   an empty environment (env -i) with HOME in its own mktemp dir and PATH=/usr/bin, so there is
 #   no XDG_RUNTIME_DIR, no DBUS_SESSION_BUS_ADDRESS (systemctl --user and systemd-run --user
 #   cannot reach the user manager), and no WAYLAND_DISPLAY or DISPLAY (no terminal can open);
-#   the only server script under that HOME is the `exit 0` stub placed for the E-09 checks
-#   further down, which nothing can run because systemd-run has no bus to reach;
+#   the only programs the start checks below name are `exit 0` stubs under that HOME and
+#   /usr/bin/true, which nothing can run because systemd-run has no bus to reach;
 # - the section stops the suite unless systemctl --user is unreachable inside that sandbox;
 # - guard() refuses any live port (see the top), and refusal cases use closed spare ports.
 sandbox() {
@@ -537,18 +537,113 @@ for args in "stop $p xllama-v2-test" "start $p Llama-v2-test" "restart $p llam" 
   expect "ctl: unit name outside ^llama[A-Za-z0-9_-]{0,59}\$ refused: '${args:0:30}'" "$rc" 2
 done
 
+# --- serverProgram (owner pick 2026-12-10: one program for every port without a unit, empty by
+# default, strict checks) ---
+# A program is a third argument for start and restart only: an absolute or ~/ path from
+# [A-Za-z0-9._/+-], no empty, . or .. segment, at most 256 characters, no arguments. Anything else
+# is refused before systemd or the network (exit 2).
+for args in "start $p relative/x" "start $p ~" "start $p ~/" "start $p /" "start $p ~user/x" "start $p /a/../b" \
+  "start $p /a/./b" "start $p /a//b" "start $p /a/" "start $p /a;id" "start $p /a\$x" "start $p ~/a/.." \
+  "restart $p x/y" "stop $p /usr/bin/true" "logs $p /usr/bin/true" "start $p /usr/bin/true extra" \
+  "start $p /$(printf 'x%.0s' {1..256})" "start $p /a<b>"; do
+  read -r -a argv <<<"$args"
+  sandbox_ctl "${argv[@]}" 2>/dev/null
+  rc=$?
+  expect "ctl program: '${args:0:30}' refused" "$rc" 2
+done
+
+# The file checks run before the state read and before a restart's stop: a program that fails one
+# is reported (exit 1) and nothing else is tried. The test files are reached through ~/ (HOME is
+# the sandbox home), so no argument carries the random temp name the live-port guard would scan.
+# Every file here sits below /tmp, which others can write, so even a clean file is refused by the
+# folder check; the passing cases use /usr/bin/true (root's), which the sandbox cannot run.
+# (mode 700 whatever the umask: the first folder refused must be /tmp, review R1-4)
+/usr/bin/mkdir -m 700 -- "$sbhome/prog"
+printf '#!/usr/bin/bash\nexit 0\n' >"$sbhome/prog/ok"
+printf '#!/usr/bin/bash\nexit 0\n' >"$sbhome/prog/noexec"
+printf '#!/usr/bin/bash\nexit 0\n' >"$sbhome/prog/groupw"
+printf '#!/usr/bin/bash\nexit 0\n' >"$sbhome/prog/a b"
+/usr/bin/chmod 700 -- "$sbhome/prog/ok" "$sbhome/prog/a b"
+/usr/bin/chmod 600 -- "$sbhome/prog/noexec"
+/usr/bin/chmod 770 -- "$sbhome/prog/groupw"
+/usr/bin/ln -s -- /usr/bin/true "$sbhome/prog/link"
+/usr/bin/ln -s -- "$sbhome/prog/a b" "$sbhome/prog/spaced"
+unit=milos-llama-server-$p.service
+# prog_case <name> <expected stderr line> <args...>
+prog_case() {
+  local name=$1 want=$2
+  shift 2
+  sandbox_ctl "$@" 2>"$tmp/ctl.err"
+  expect "ctl program $name: exit 1" "$?" 1
+  expect "ctl program $name: says why" "$(grep -cxF -- "llama-ctl: $want" "$tmp/ctl.err")" 1
+  expect "ctl program $name: tried nothing after that" \
+    "$(grep -cE -- 'Could not (read|start|stop)' "$tmp/ctl.err")" 0
+}
+prog_case "unset, start" "No server program is set for port $p (the serverProgram setting)." start "$p"
+prog_case "unset, restart" "No server program is set for port $p (the serverProgram setting)." restart "$p"
+prog_case "missing (~/ is the sandbox HOME)" \
+  "Server program not found, or a folder on its path cannot be read: $sbhome/prog/none" start "$p" "~/prog/none"
+prog_case "a folder" "Server program is not an executable file: $sbhome/prog" start "$p" "~/prog"
+prog_case "not executable" "Server program is not an executable file: $sbhome/prog/noexec" \
+  start "$p" "~/prog/noexec"
+prog_case "writable by the group" \
+  "Server program must be owned by you or root and not writable by group or others: $sbhome/prog/groupw" \
+  start "$p" "~/prog/groupw"
+prog_case "below a folder others can write (/tmp)" \
+  "A folder above the server program must be owned by you or root and not writable by group or others: /tmp" \
+  start "$p" "~/prog/ok"
+# Review R1-8: exactly 256 characters passes the syntax check (and then is not found)
+long_prog=/$(printf 'x%.0s' {1..255})
+prog_case "exactly 256 characters is accepted, then not found" \
+  "Server program not found, or a folder on its path cannot be read: $long_prog" start "$p" "$long_prog"
+# Review R2-3: realpath and stat run under a deadline (a stalled mount cannot hang the helper)
+expect "ctl program: realpath has a deadline" \
+  "$(grep -cF -- '$(/usr/bin/timeout -k 1 3 /usr/bin/realpath -e -- "$p"' "$ctl")" 1
+expect "ctl program: stat has a deadline" "$(grep -cF -- '$(/usr/bin/timeout -k 1 3 /usr/bin/stat -c' "$ctl")" 1
+expect "ctl program: those are the only realpath and stat calls" \
+  "$(grep -cE -- '/usr/bin/(realpath|stat) ' "$ctl")" 2
+prog_case "resolves to a path outside the allowlist" \
+  "Server program path has characters outside [A-Za-z0-9._/+-]." start "$p" "~/prog/spaced"
+prog_case "restart checks before it stops" "Server program is not an executable file: $sbhome/prog/noexec" \
+  restart "$p" "~/prog/noexec"
+# Passing cases reach the state read (and fail there: no user manager in the sandbox). The link
+# sits in a folder below /tmp, so it passes only because the resolved file is checked.
+for args in "start $p /usr/bin/true" "restart $p /usr/bin/true" "start $p ~/prog/link"; do
+  read -r -a argv <<<"$args"
+  sandbox_ctl "${argv[@]}" 2>"$tmp/ctl.err"
+  expect "ctl program $args: checks pass -> state read" \
+    "$(grep -cxF -- "llama-ctl: Could not read the state of $unit." "$tmp/ctl.err")" 1
+  expect "ctl program $args: no program complaint" "$(grep -cE -- 'program|folder' "$tmp/ctl.err")" 0
+done
+# What systemd-run runs is the checked, resolved path, never the setting's text
+expect "ctl program: systemd-run runs the resolved path" \
+  "$(grep -cE -- '^    -- "\$SERVER"; then$' "$ctl")" 1
+expect "ctl program: SERVER comes from realpath" "$(grep -cE -- '^  SERVER=\$real$' "$ctl")" 1
+# QML wiring (review R1-9; the decisions themselves are tested in tst_model.qml): a bad value is a
+# config error, a start without a program never runs a helper (a swap fails visibly instead), and
+# without a program the panel offers no start or restart and always says why
+bw=$root/BarWidget.qml
+lsq=$root/LlamaServer.qml
+expect "qml program: a bad serverProgram is a config error" \
+  "$(grep -cF -- 'configError: portsCfg.error || unitsCfg.error || programCfg.error' "$bw")" 1
+expect "qml program: runCtl runs nothing for a null argv" "$(grep -cE -- '^    if \(argv === null\) \{$' "$bw")" 1
+expect "qml program: a swap without a program fails visibly" \
+  "$(grep -cF -- 'root.swap = Model.withSwap(root.swap, { failed: Model.NO_PROGRAM })' "$bw")" 1
+expect "qml program: request and restart check the program first" \
+  "$(grep -cF -- 'root.programMissing(port)) {' "$bw")" 2
+expect "qml program: start and restart chips hidden without a program" "$(grep -cF -- '!root.noProgram &&' "$lsq")" 2
+expect "qml program: the note shows whenever the program is missing" \
+  "$(grep -cxF -- '    visible: root.noProgram' "$lsq")" 1
+
 # An unreadable unit state (here: no user manager in the sandbox) is a failure, never a no-op
-# success (E-09). The server script is a stub inside the sandbox HOME so that start gets as far
-# as reading the state; nothing can run it, because systemd-run has no bus to reach.
-/usr/bin/mkdir -p -- "$sbhome/.local/bin"
-printf '#!/usr/bin/bash\nexit 0\n' >"$sbhome/.local/bin/qwen4-server"
-/usr/bin/chmod 700 -- "$sbhome/.local/bin/qwen4-server"
+# success (E-09). Start and restart on the widget's own unit name /usr/bin/true as the program so
+# that they get as far as reading the state; nothing can run it, because systemd-run has no bus.
 # Review finding 10 (2026-12-10): start on a mapped unit reads the state first as well.
-for args in "stop $p" "restart $p" "start $p" "stop $p llama-v2-test-nounit" "restart $p llama-v2-test-nounit" \
-  "start $p llama-v2-test-nounit"; do
+for args in "stop $p" "restart $p /usr/bin/true" "start $p /usr/bin/true" "stop $p llama-v2-test-nounit" \
+  "restart $p llama-v2-test-nounit" "start $p llama-v2-test-nounit"; do
   read -r -a argv <<<"$args"
   unit=milos-llama-server-$p.service
-  [ "${#argv[@]}" -eq 3 ] && unit=${argv[2]}.service
+  [ "${#argv[@]}" -eq 3 ] && [[ ${argv[2]} == llama* ]] && unit=${argv[2]}.service
   sandbox_ctl "${argv[@]}" 2>"$tmp/ctl.err"
   rc=$?
   expect "ctl $args: unreadable unit state -> exit 1" "$rc" 1

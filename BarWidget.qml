@@ -24,9 +24,10 @@ BarWidget {
 
   // Plugin folder on disk, for the helper scripts ("" when it is not a usable local path)
   readonly property string dir: Model.localPath(Qt.resolvedUrl(".").toString())
-  readonly property var portsCfg: Model.parsePorts(setting("ports", "8080,9931"))
+  readonly property var portsCfg: Model.parsePorts(setting("ports", "9931"))
   readonly property var unitsCfg: Model.parseUnits(setting("units", "9931=llama"))
-  readonly property string configError: portsCfg.error || unitsCfg.error
+  readonly property var programCfg: Model.parseProgram(setting("serverProgram", ""))
+  readonly property string configError: portsCfg.error || unitsCfg.error || programCfg.error
     || (root.dir === "" ? "the plugin folder is not a local path the helpers can run from" : "")
   readonly property string portsArg: portsCfg.ports.join(",")
   readonly property string unitsArg: Model.unitsArg(unitsCfg.map)
@@ -147,24 +148,38 @@ BarWidget {
     flashTimer.restart()
   }
 
-  // argv for one step; the unit name comes from the validated `units` map
+  // argv for one step (Model.ctlArgs): the unit name comes from the validated `units` map, the
+  // program from the validated `serverProgram`; null when a start has no program to run
   function ctlArgv(action, port, model) {
-    var argv = ["/usr/bin/bash", root.dir + "/bin/llama-ctl.sh", action, String(port)]
-    if (action === "load" || action === "unload") return argv.concat([model])
-    var u = Model.unitFor(port, root.unitsCfg.map)
-    return u.kind === "service" ? argv.concat([u.name]) : argv
+    var args = Model.ctlArgs(action, port, model, root.unitsCfg.map, root.programCfg.program)
+    return args === null ? null : ["/usr/bin/bash", root.dir + "/bin/llama-ctl.sh"].concat(args)
   }
 
   function runCtl(action, port, model) {
+    var argv = root.ctlArgv(action, port, model || "")
+    if (argv === null) {
+      if (root.swapping) root.swap = Model.withSwap(root.swap, { failed: Model.NO_PROGRAM })
+      else root.setFlash(Model.NO_PROGRAM)
+      return
+    }
     ctlProc.step = { action: action, port: port, model: model || "" }
-    ctlProc.command = root.ctlArgv(action, port, model || "")
+    ctlProc.command = argv
     ctlProc.running = true
     ctlDeadline.restart()
+  }
+
+  // A port without a unit starts only with a serverProgram (the chips are hidden without one)
+  function programMissing(port) {
+    return Model.programMissing(port, root.unitsCfg.map, root.programCfg.program)
   }
 
   // A start or load: planned through the swap guard (Model.startSwap) on a fresh status only
   function request(action, port, model) {
     if (root.demo !== "" || root.configError || ctlProc.running || root.swapping) return
+    if (action === "start" && root.programMissing(port)) {
+      root.setFlash(Model.NO_PROGRAM)
+      return
+    }
     var r = Model.startSwap(root.info, { action: action, port: port, model: model || "" }, root.roles,
                             Date.now(), root.infoAt, 2 * pollTimer.interval)
     if (r.flash) root.setFlash(r.flash)
@@ -175,8 +190,9 @@ BarWidget {
   }
 
   // stop | restart | unload | logs: stop and unload free memory and need no guard. restart is
-  // offered only for a running server; a single server's restart keeps its own model, but a
-  // router's may load its startup models, so Model.restartBlocked decides it like a start.
+  // offered only for a running server; a mapped single server's restart keeps its own model, but a
+  // router's may load its startup models and a transient unit's runs the current serverProgram,
+  // so Model.restartBlocked decides those like a start.
   function ctl(action, port, model) {
     if (root.demo !== "" || root.configError) return
     if (action === "logs") {
@@ -184,6 +200,10 @@ BarWidget {
       return
     }
     if (["stop", "restart", "unload"].indexOf(action) < 0 || ctlProc.running || root.swapping) return
+    if (action === "restart" && root.programMissing(port)) {
+      root.setFlash(Model.NO_PROGRAM)
+      return
+    }
     if (action === "restart") {
       var why = Model.restartBlocked(root.info, port, root.roles, Date.now(), root.infoAt, 2 * pollTimer.interval)
       if (why !== "") {

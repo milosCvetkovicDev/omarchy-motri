@@ -28,7 +28,7 @@ Panel {
     return null
   }
   readonly property string base: "http://127.0.0.1:" + (sel ? sel.port : (hostWidget && hostWidget.portsCfg.ports.length
-    ? hostWidget.portsCfg.ports[0] : 8080))
+    ? hostWidget.portsCfg.ports[0] : 9931))
   readonly property var snip: Model.snippets(base, sel ? sel.model : "")
 
   readonly property color fg: root.barForeground

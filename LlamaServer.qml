@@ -27,6 +27,10 @@ Column {
   readonly property bool unitRunning: server !== null
     && ["active", "activating", "reloading"].indexOf(server.unitState) >= 0
   readonly property bool locked: host === null || host.ctlBusy || host.swapping
+  // a port without a unit and no serverProgram: no start or restart chip, a note instead
+  // (a demo shows the chips as with a program set: demos change nothing)
+  readonly property bool noProgram: host !== null && host.demo === "" && server !== null
+                                    && host.programMissing(server.port)
   readonly property string st: Model.serverState(server)
   readonly property var mine: instances.filter(function(x) { return server !== null && x.port === server.port })
   // what a model row shows while its index is past a list that just got shorter: nothing to act on
@@ -277,7 +281,7 @@ Column {
     spacing: Style.space(6)
 
     LlamaChip {
-      visible: !root.locked && !root.unitRunning && ["off", "failed"].indexOf(root.st) >= 0
+      visible: !root.locked && !root.noProgram && !root.unitRunning && ["off", "failed"].indexOf(root.st) >= 0
       text: root.startLabel()
       fg: root.fg
       accent: root.chipAccent(root.planFor("start", ""), text)
@@ -297,7 +301,7 @@ Column {
     }
 
     LlamaChip {
-      visible: !root.locked && root.unitRunning && root.ready
+      visible: !root.locked && !root.noProgram && root.unitRunning && root.ready
       text: "restart"
       fg: root.fg
       accent: root.warning
@@ -343,6 +347,17 @@ Column {
     width: root.width
     textFormat: Text.PlainText
     text: "Started outside the widget: stop it where it was started, or map its unit in the units setting."
+    color: root.muted
+    font.family: root.fontFamily
+    font.pixelSize: root.fontSize
+    wrapMode: Text.Wrap
+  }
+
+  Text {
+    visible: root.noProgram
+    width: root.width
+    textFormat: Text.PlainText
+    text: Model.NO_PROGRAM
     color: root.muted
     font.family: root.fontFamily
     font.pixelSize: root.fontSize

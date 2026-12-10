@@ -23,10 +23,13 @@ needs no root.
 - **A request history** read from the journal. See
   [Request history](#request-history-binllama-reportsh).
 
-The default ports are 8080 and 9931, and the widget reads whichever `llama-server` answers there,
-single-model or router. Port 9931 is mapped to the user unit `llama.service`. A port without a unit
-is started through a transient unit that runs `~/.local/bin/qwen4-server`; see
-[Start and stop](#start-and-stop). [Settings](#settings) changes the ports and the unit mapping.
+The default port is 9931, the default of current `llama-server` builds (older builds used 8080;
+add it to `ports` if your server listens there), and the widget reads whichever
+`llama-server` answers there, single-model or router. Port 9931 is mapped to the user unit
+`llama.service`. A port you add without a unit is started through a transient unit that runs the
+program you name in `serverProgram`; with none set, such a port offers no start. See
+[Start and stop](#start-and-stop). [Settings](#settings) changes the ports, the unit mapping and the
+program.
 
 ## Requirements
 
@@ -34,7 +37,7 @@ is started through a transient unit that runs `~/.local/bin/qwen4-server`; see
 - A llama.cpp `llama-server` on a loopback port. `--metrics` adds the speeds and token totals;
   without `/slots` the bar cannot show live tokens/s.
 - At these paths: `/usr/bin/bash`, `curl`, `jq`, `ss`, `systemctl`, `systemd-run`, `journalctl`,
-  `timeout`, `head` and `cat` (all under `/usr/bin`).
+  `timeout`, `head`, `cat`, `realpath` and `stat` (all under `/usr/bin`).
 - Optional, also under `/usr/bin`: `nvidia-smi` for the GPU row, `wl-copy` for the copy buttons, `xdg-open` for the web
   UI, `notify-send`, and a terminal for the logs. The helpers run with `PATH=/usr/bin`, so the
   terminal itself must be under `/usr/bin` too: `xdg-terminal-exec` is used when it finds a
@@ -62,6 +65,17 @@ omarchy plugin update milos.llama
 ```
 
 It shows the incoming diff and asks before it applies it.
+
+Updating from a version without `serverProgram`: the default `ports` was `8080,9931`, and a port
+without a unit started the fixed `~/.local/bin/qwen4-server`. If you relied on either, set them:
+
+```sh
+omarchy bar set milos.llama ports '8080,9931'
+omarchy bar set milos.llama serverProgram '~/.local/bin/qwen4-server'
+```
+
+A server the old version started on a port you no longer watch keeps running, out of the swap
+guard's sight; stop it with `systemctl --user stop milos-llama-server-<port>`.
 
 ## What it shows
 
@@ -108,8 +122,9 @@ Per widget in `~/.config/omarchy/shell.json`:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `ports` | `8080,9931` | llama-server ports on 127.0.0.1: comma-separated integers 1-65535, at most 4, duplicates dropped; anything else is refused as a whole and the bar shows `?` |
+| `ports` | `9931` | llama-server ports on 127.0.0.1: comma-separated integers 1-65535, at most 4, duplicates dropped; anything else is refused as a whole and the bar shows `?` |
 | `units` | `9931=llama` | `port=unit` pairs for servers that have their own systemd user unit file; a port not listed uses the widget's transient unit `milos-llama-server-<port>`. A mapped unit name must start with `llama` and match `^llama[A-Za-z0-9_-]{0,59}$` (at most 64 characters, no dots, no `@`, `.service` is added), so a typo cannot point start, stop or restart at an unrelated service such as `pipewire`; anything else is refused as a whole |
+| `serverProgram` | empty | the one program that start runs for every port without a `units` entry (see [Start and stop](#start-and-stop)); empty: such a port shows no start or restart, and the panel says so. An absolute or `~/` path from `A-Z a-z 0-9 . _ / + -`, no empty, `.` or `..` segment, at most 256 characters, no arguments; anything else is refused and the bar shows `?` |
 | `pollSeconds` | `3` | bar refresh interval, 2-60 s (1.5 s while a request runs or a switch waits, 2 s while the panel is open, at least 10 s while nothing listens) |
 
 ## Router mode
@@ -179,10 +194,13 @@ instead of being worked around. Starting a router is planned like any start, bec
 can load a model on startup (`load-on-startup`), which the widget cannot see in advance. For the
 same reason, restarting a router is refused, with a message, while a model on another port holds
 the GPU or another port's state is not known, or while the last status is not fresh; its own
-models do not count, since they stop with it. Restarting a single server keeps its own model. The role
+models do not count, since they stop with it. The same rule holds for a server on the widget's
+transient unit: its restart runs the current `serverProgram`, which may not be the program that
+started it. Restarting a single server on a mapped unit keeps its own model. The role
 of a port is known when it answers ready with a role now, when it is on the widget's transient
-unit (always a single-model server: the control script can only run the fixed qwen4 script
-there), or when a port mapped to a service unit in `units` answered with a role earlier in this
+unit (taken as a single-model server until it answers with its own role; a start releases the GPU
+first whichever role the started server has, and restart is offered only to a server that answers,
+so a `serverProgram` that starts a router is planned safely too), or when a port mapped to a service unit in `units` answered with a role earlier in this
 session (the role seen last wins; ports no longer configured are forgotten). A service port that
 has not answered in this session has a guessed role: it is shown as a router, but no plan rests
 on the guess. Starting it is a plain start while nothing holds the GPU, and is refused while
@@ -201,14 +219,38 @@ array, so a complete model list would be read as "did not answer".
 For a port with a `units` entry, start, stop, restart and logs use that unit
 (`systemctl --user start llama.service`, `journalctl --user -u llama.service`).
 
-Other ports use a transient unit: `start` runs `~/.local/bin/qwen4-server` as
+Other ports use a transient unit: `start` runs the program named in `serverProgram` as
 `milos-llama-server-<port>` (`systemd-run --user`, `Type=exec`), with the port in
-`LLAMA_ARG_PORT`, llama-server's own environment variable for `--port`. systemd owns the process
-tree, so stop reaches every child, there are no PID files, and the log is in the user journal:
+`LLAMA_ARG_PORT`, llama-server's own environment variable for `--port`. One program serves every
+such port. It is empty by default, and then such a port shows no start or restart, only a note in
+the panel. Set it, for example, to a script of your own:
 
 ```sh
-journalctl --user -u milos-llama-server-8080 -f
-systemctl --user stop milos-llama-server-8080
+omarchy bar set milos.llama serverProgram '~/.local/bin/llama-start'
+```
+
+Before a start, and before a restart stops anything, the control helper checks the program and
+refuses it with a notification unless all of these hold: the value is an absolute or `~/` path
+from `A-Z a-z 0-9 . _ / + -`, with no empty, `.` or `..` segment, at most 256 characters and no
+arguments (the widget checks this too, and the bar shows `?` for a value that breaks it); the path,
+with every symlink resolved, still uses only those characters and is at most 512 long; it is a
+regular executable file; and
+the file and every folder above it are owned by you or root and not writable by group or others. So
+a program below `/tmp` is refused, and so is one in a folder another user can write. systemd-run
+gets the resolved path as an argument, never through a shell. Since only you or root can change
+anything on that path, the time between the check and the start gives no one else a way in.
+
+Known limit: the widget checks only the value's form, and the file checks run in the helper at the
+start itself. In a switch that start is the last step, so a program that fails them (missing, not
+executable, in a folder others can write) fails the switch after the other model was already
+stopped or unloaded; the panel says which steps ran.
+
+systemd owns the process tree, so stop reaches every child, there are no PID files, and the log is
+in the user journal:
+
+```sh
+journalctl --user -u milos-llama-server-9932 -f
+systemctl --user stop milos-llama-server-9932
 ```
 
 A server that cannot be executed fails the start with a notification; one that exits with an
@@ -218,7 +260,7 @@ unit's state: when it cannot be read (no answer from the user manager within 3 s
 at all) the action fails with "Could not read the state of <unit>." instead of doing nothing and
 reporting success; only an `inactive` (or `failed`, which is reset) unit makes stop a no-op.
 
-The server script must take its port from `LLAMA_ARG_PORT` (or not set `--port` at all) and should
+The program must take its port from `LLAMA_ARG_PORT` (or not set `--port` at all) and should
 bind 127.0.0.1. A server started any other way is shown, and the panel says which unit its
 listening process runs in (from `/proc/<pid>/cgroup`), but the widget only stops units it knows.
 
@@ -233,7 +275,7 @@ reads those lines (read-only, nothing is sent to a server and nothing is written
 bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh today
 bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh 7d
 bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh 24h json
-bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh 7d text milos-llama-server-8080,llama
+bash ~/.config/omarchy/plugins/milos.llama/bin/llama-report.sh 7d text milos-llama-server-9932,llama
 ```
 
 One row per local day, unit and model: finished requests, generation tokens/s (median and the
@@ -263,8 +305,9 @@ row; the history goes back as far as the journal does. The widget does not run t
   systemd keeps the transient unit file in `$XDG_RUNTIME_DIR/systemd/transient/`.
 - Processes: `bin/llama-info.sh` per poll (`curl`, `jq`, one `systemctl --user show`, one
   `ss -Hltnp`, and `nvidia-smi` only while the panel is open); `wl-copy` for the copy buttons;
-  `xdg-open` for the web UI; a terminal running `journalctl` for logs; `systemd-run`,
-  `systemctl --user` and `curl` for start, stop, load and unload.
+  `xdg-open` for the web UI; a terminal running `journalctl` for logs; `realpath` and `stat` to
+  check `serverProgram`, then `systemd-run`, `systemctl --user` and `curl` for start, stop, load
+  and unload; and the `serverProgram` you set, which systemd runs in the transient unit.
 
 ## Security
 
@@ -291,6 +334,11 @@ Written to the Omarchy plugin marketplace rules (`SECURITY.md` of
   start with `llama`, `^llama[A-Za-z0-9_-]{0,59}$`, so the widget cannot start, stop or restart
   any other user service); model ids in QML and in the control helper, which builds the JSON body
   with `jq --arg`; both helpers refuse extra arguments;
+- `serverProgram` is validated in QML and again in the control helper, which then resolves it and
+  checks the file and every folder above it (owned by you or root, not writable by group or
+  others) before it reads a unit's state or stops anything; systemd-run runs the resolved path
+  (see [Start and stop](#start-and-stop)). The widget never runs a program for a port with no
+  `serverProgram` and no unit;
 - every command is an argv array; no shell strings, no `eval`, no values in arithmetic before
   validation; `--` before data for `wl-copy`, `systemctl` and `curl`;
 - the status poll and every control action (start, stop, restart, load, unload) run their helper
@@ -324,7 +372,11 @@ asked about, that a sleeping server gets no `/slots`, that a port whose role is 
 nothing else, that a skipped port gets no request at all, and that load and unload send the
 expected body. A missing log fails every count, so a count of 0 cannot pass when the fake never
 started. Control tests run against the fake only, in an empty environment without a session bus;
-there, stop, start and restart must fail because the unit state cannot be read.
+there, stop, start and restart must fail because the unit state cannot be read. The
+`serverProgram` checks are tested there as well: each refused value or file (missing, a folder,
+not executable, writable by the group, below `/tmp`, a symlink to a path with other characters,
+none set) must fail before the state read, also on restart, and `/usr/bin/true` and a symlink to it
+must pass them. A file owned by another user is not tested, since that needs a second account.
 `Model.js` (validation, state, swap guard and its wiring: plan, step exits, the re-plan before the
 last step, timeouts, failure text; bar text) runs under `qmltestrunner`; the QML audit is
 first checked against fixtures it must flag. Full mode also reads the real `nvidia-smi`, systemd
@@ -340,7 +392,7 @@ fixture and polls again.
 ## Removing
 
 ```sh
-systemctl --user stop milos-llama-server-8080   # only if the widget started a server
+systemctl --user stop milos-llama-server-<port>   # for each port where the widget started a server
 omarchy plugin remove milos.llama
 ```
 
@@ -348,7 +400,7 @@ omarchy plugin remove milos.llama
 `omarchy plugin add` makes. A linked folder is only unlinked. A folder without a `.git` directory
 (a hand-made copy) is moved to `~/.config/omarchy/plugins/.milos.llama.bak.<UTC timestamp>`
 instead; delete that backup yourself when you no longer need it. Nothing else stays behind: systemd unloads the transient unit when it stops (a
-failed one stays listed until `systemctl --user reset-failed milos-llama-server-8080`); its log
+failed one stays listed until `systemctl --user reset-failed milos-llama-server-<port>`); its log
 lines stay in the user journal until journald rotates them.
 
 ## Issues and security

@@ -18,8 +18,9 @@
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "ports": "8080,9931",
+      "ports": "9931",
       "units": "9931=llama",
+      "serverProgram": "",
       "pollSeconds": 3
     },
     "schema": [
@@ -27,8 +28,8 @@
         "key": "ports",
         "type": "string",
         "label": "llama-server ports on 127.0.0.1",
-        "description": "Comma-separated, at most 4, e.g. 8080,9931. Anything else is refused as a whole.",
-        "defaultValue": "8080,9931"
+        "description": "Comma-separated, at most 4, e.g. 9931,9932. Anything else is refused as a whole.",
+        "defaultValue": "9931"
       },
       {
         "key": "units",
@@ -36,6 +37,13 @@
         "label": "systemd user units per port",
         "description": "port=unit pairs for servers with their own unit file, e.g. 9931=llama. A unit name must start with llama (^llama[A-Za-z0-9_-]{0,59}$); any other name refuses the whole setting. Other ports use the widget's unit milos-llama-server-<port>. A mapped port's role is known only once it has answered this session; until then a start is refused while another model is loaded.",
         "defaultValue": "9931=llama"
+      },
+      {
+        "key": "serverProgram",
+        "type": "string",
+        "label": "Program that starts a port without a unit",
+        "description": "Absolute or ~/ path of one program (no arguments) that start runs for every port without a units entry, in the transient unit milos-llama-server-<port>, with the port in LLAMA_ARG_PORT. Empty (the default): such a port offers no start. Characters [A-Za-z0-9._/+-] only; the file and every folder above it must be owned by you or root and not writable by group or others.",
+        "defaultValue": ""
       },
       {
         "key": "pollSeconds",
