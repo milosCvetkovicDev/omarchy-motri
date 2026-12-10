@@ -110,6 +110,8 @@ source_lines() {
 }
 
 # The sentinel line carries the source's exit status; when it is missing the cap cut the input.
+# After the cut the source dies of SIGPIPE, which pipefail would turn into a failed report, so
+# the status is jq's own (the third command of the pipeline).
 out=$({
   source_lines
   printf '\n{"__end":%d}\n' "$?"
@@ -127,7 +129,10 @@ out=$({
      if ($l | keys) == ["__end"] and ($l.__end | type) == "number" then .end = $l.__end
      elif ($l.MESSAGE | type) != "string" then .
      else
-       (($l._SYSTEMD_USER_UNIT // $l.USER_UNIT // "") | tostring | sub("\\.service$"; "")) as $unit
+       # A unit logs as itself; the user manager logs about a unit ("Failed with result") as
+       # init.scope, naming that unit in USER_UNIT only
+       ((if ($l._SYSTEMD_USER_UNIT // "init.scope") == "init.scope" then $l.USER_UNIT // ""
+         else $l._SYSTEMD_USER_UNIT end) | tostring | sub("\\.service$"; "")) as $unit
        | if ($units | index($unit)) == null then . else
            (($l._PID // "") | tostring | select(test("^[0-9]{1,10}$")) // "0") as $pid
            | ((($l.__REALTIME_TIMESTAMP // "0") | tostring | tonumber? // 0) / 1000000 | floor) as $ts
@@ -194,7 +199,8 @@ out=$({
       unfinished: (.open | length),
       warnings: (.warn | classes), errors: (.err | classes), unitFailures: .fail
     } end
-') || die "report failed"
+'
+exit "${PIPESTATUS[2]}") || die "report failed"
 [ -n "$out" ] || die "report failed"
 
 if [ "$format" = "json" ]; then

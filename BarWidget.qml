@@ -22,11 +22,12 @@ BarWidget {
   id: root
   moduleName: "milos.llama"
 
-  // Plugin folder on disk, for the helper scripts
-  readonly property string dir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/$/, "")
+  // Plugin folder on disk, for the helper scripts ("" when it is not a usable local path)
+  readonly property string dir: Model.localPath(Qt.resolvedUrl(".").toString())
   readonly property var portsCfg: Model.parsePorts(setting("ports", "8080,9931"))
   readonly property var unitsCfg: Model.parseUnits(setting("units", "9931=llama"))
   readonly property string configError: portsCfg.error || unitsCfg.error
+    || (root.dir === "" ? "the plugin folder is not a local path the helpers can run from" : "")
   readonly property string portsArg: portsCfg.ports.join(",")
   readonly property string unitsArg: Model.unitsArg(unitsCfg.map)
   readonly property int pollMs: 1000 * Model.clampInt(setting("pollSeconds", 3), 2, 60, 3)
@@ -37,7 +38,7 @@ BarWidget {
 
   property var info: null         // last validated status (Model.validate)
   property real infoAt: 0         // when the poll behind `info` started (ms)
-  property var gpu: null          // last validated GPU sample (full polls only)
+  property var gpu: null          // GPU sample of the last answer (full polls only, else null)
   property var rates: ({})        // live tokens/s per instance key
   property var samples: ({})      // last n_decoded sample per instance key
   property var roles: ({})        // last seen role per port, for Model.plan
@@ -117,23 +118,28 @@ BarWidget {
     root.samples = r.samples
     root.rates = r.rates
     root.roles = Model.updateRoles(root.roles, v)
-    // Every full answer replaces the GPU sample, a failed one included, so it is never stale
-    if (v.error === undefined && v.mode === "full") root.gpu = v.gpu
-    if (v.error !== undefined) root.gpu = null
+    // Every answer replaces the GPU sample (a bar answer or an error clears it), so a panel
+    // reopened after bar polls shows no old reading until its first full answer
+    root.gpu = Model.gpuAfter(v)
     root.info = v
     root.updatedAt = Qt.formatTime(new Date(), "HH:mm:ss")
     root.advanceSwap(now)
   }
 
+  // A demo name sets its fixture; clearing it returns to the state before the first poll, and the
+  // poll timer (running again, triggeredOnStart) asks the helpers at once
   function applyDemo() {
-    if (root.demo === "") return
-    var d = Model.demo(root.demo) || Model.demo("helper-error")
-    root.info = Model.validate(d.raw)
-    root.gpu = root.info.error === undefined ? root.info.gpu : null
-    root.rates = d.rates
-    root.swap = d.swap
-    root.flash = Model.plain(d.flash || "", 160)
-    root.updatedAt = "12:00:00"
+    var s = Model.demoState(root.demo)
+    root.info = s.info
+    root.gpu = s.gpu
+    root.rates = s.rates
+    root.samples = s.samples
+    root.roles = s.roles
+    root.swap = s.swap
+    root.flash = s.flash
+    root.updatedAt = s.updatedAt
+    root.selected = s.selected
+    root.infoAt = s.infoAt
   }
 
   function setFlash(text) {
@@ -168,8 +174,9 @@ BarWidget {
     root.runCtl(r.run.action, r.run.port, r.run.model)
   }
 
-  // stop | restart | unload | logs: these free memory or keep a holder in place, so they need no
-  // guard. restart is offered only for a running server.
+  // stop | restart | unload | logs: stop and unload free memory and need no guard. restart is
+  // offered only for a running server; a single server's restart keeps its own model, but a
+  // router's may load its startup models, so Model.restartBlocked decides it like a start.
   function ctl(action, port, model) {
     if (root.demo !== "" || root.configError) return
     if (action === "logs") {
@@ -177,6 +184,14 @@ BarWidget {
       return
     }
     if (["stop", "restart", "unload"].indexOf(action) < 0 || ctlProc.running || root.swapping) return
+    if (action === "restart") {
+      var why = Model.restartBlocked(root.info, port, root.roles, Date.now(), root.infoAt, 2 * pollTimer.interval)
+      if (why !== "") {
+        root.setFlash(why)
+        root.poll()
+        return
+      }
+    }
     root.runCtl(action, port, model || "")
   }
 
@@ -330,8 +345,8 @@ BarWidget {
 
   // Server and model control (llama-ctl.sh). Its output is not read; the helper reports failures
   // with its own notification and every systemctl, systemd-run and curl call in it has a deadline.
-  // restart is the longest (timeout T plus kill-after K each): 68 s for a service unit (read the
-  // state 3+1, stop 30+2, start 30+2) and 60 s for a transient one (read 4, stop 32, reset-failed
+  // restart is the longest (timeout T plus kill-after K each): 72 s for a service unit (read the
+  // state 3+1, stop 30+2, read 3+1, start 30+2) and 60 s for a transient one (read 4, stop 32, reset-failed
   // 4, read 4, reset-failed 4, systemd-run 10+2), plus notify-send, which has no limit of its own,
   // on a failure path. exitStatus is compared with 0 (normal exit): Quickshell's Process has no
   // NormalExit enum of its own.

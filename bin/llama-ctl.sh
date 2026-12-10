@@ -92,6 +92,14 @@ read_state() {
 
 start() {
   if [ "$TRANSIENT" = 0 ]; then
+    read_state || return 1
+    case $STATE in
+      active | activating | reloading | refreshing) return 0 ;;
+      deactivating | maintenance)
+        notify "$UNIT is still $STATE; try again in a moment."
+        return 1
+        ;;
+    esac
     if ! /usr/bin/timeout -k 2 30 /usr/bin/systemctl --user start -- "$UNIT"; then
       notify "Could not start $UNIT. Log: journalctl --user -u $UNIT"
       return 1

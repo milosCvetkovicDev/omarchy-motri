@@ -49,6 +49,9 @@ cleanup() {
   stop_fake b
   /usr/bin/rm -f -- "$tmp/pwned" "$tmp/audit/bad.qml" "$tmp/audit/good.qml" "$tmp/ctl.err"
   /usr/bin/rmdir -- "$tmp/audit" 2>/dev/null
+  /usr/bin/rm -f -- "$tmp/term/launcher-none" "$tmp/term/launcher-ok" "$tmp/term/term" "$tmp/term/notifier" \
+    "$tmp/term/log"
+  /usr/bin/rmdir -- "$tmp/term" 2>/dev/null
   /usr/bin/rmdir -- "$tmp"
   /usr/bin/rm -f -- "$sbhome/.local/bin/qwen4-server"
   /usr/bin/rmdir -- "$sbhome/.local/bin" 2>/dev/null
@@ -320,6 +323,8 @@ check "router: models that are not loaded carry no endpoint data" \
 check "router: no markup characters anywhere" 'tostring | test("[<>&]") | not' "$out"
 check "router: modelsTotal is the router's own count (12), more than the 8 listed ids" \
   "$R.modelsTotal == 12 and ($R.models | length) == 8 and $R.propsState == \"ok\"" "$out"
+check "router: the four left out are counted; three loaded ones hold the GPU, the bare string is unknown" \
+  "$R.modelsOmitted == {count: 4, holding: 3, unknown: 1}" "$out"
 expect "router: every per-model GET carries autoload=false" \
   "$(unmarked b '^GET /(slots|metrics|props)\?' '&autoload=false$')" 0
 expect "router: per-model GETs were sent (for the two loaded, listed models)" \
@@ -369,9 +374,23 @@ check "two servers: mapped unit reported as a service unit" \
 
 serve router-many b
 out=$(run_info "$port_b" bar)
-check "router-many: 16 of 20 listed" "$R.modelsTotal == 20 and ($R.models | length) == 16 and $R.models[15].id == \"m15\"" "$out"
+# Pins changed 2026-12-10 (review finding 4, owner's pick "Holders first"): a model that holds the
+# GPU is listed even past the first 16, so the switch can release it; the list keeps the router's order
+check "router-many: 16 of 20 listed; the loaded model past the cap is listed, in the router's order" \
+  "$R.modelsTotal == 20 and ($R.models | length) == 16 and $R.models[15].id == \"m17\"
+   and [$R.models[].id] == ([range(0; 15)] | map(\"m\" + (if . < 10 then \"0\" else \"\" end) + tostring)) + [\"m17\"]
+   and $R.modelsOmitted == {count: 4, holding: 0, unknown: 0}" "$out"
 expect "router-many: loaded model inside the cap asked" "$(requests b 'model=m03&autoload=false$')" 2
-expect "router-many: loaded model past the cap never asked" "$(requests b 'model=m17')" 0
+expect "router-many: loaded model past the cap asked too, with autoload=false" "$(requests b 'model=m17&autoload=false$')" 2
+
+# More holders than the cap, a holder with an id outside the identifier rule, an entry that is not an
+# object and a duplicate id: what is left out is counted, by whether it holds the GPU
+serve router-crowd b
+out=$(run_info "$port_b" bar)
+check "router-crowd: the first 16 holders listed, the rest counted (holding, unknown)" \
+  "$R.modelsTotal == 22 and ($R.models | length) == 16 and $R.models[0].id == \"h00\" and $R.models[15].id == \"h15\"
+   and $R.modelsOmitted == {count: 6, holding: 3, unknown: 1}" "$out"
+check "router-crowd: no markup characters anywhere" 'tostring | test("[<>&]") | not' "$out"
 
 serve router-auth b
 out=$(run_info "$port_b" bar)
@@ -524,7 +543,9 @@ done
 /usr/bin/mkdir -p -- "$sbhome/.local/bin"
 printf '#!/usr/bin/bash\nexit 0\n' >"$sbhome/.local/bin/qwen4-server"
 /usr/bin/chmod 700 -- "$sbhome/.local/bin/qwen4-server"
-for args in "stop $p" "restart $p" "start $p" "stop $p llama-v2-test-nounit" "restart $p llama-v2-test-nounit"; do
+# Review finding 10 (2026-12-10): start on a mapped unit reads the state first as well.
+for args in "stop $p" "restart $p" "start $p" "stop $p llama-v2-test-nounit" "restart $p llama-v2-test-nounit" \
+  "start $p llama-v2-test-nounit"; do
   read -r -a argv <<<"$args"
   unit=milos-llama-server-$p.service
   [ "${#argv[@]}" -eq 3 ] && unit=${argv[2]}.service
@@ -553,6 +574,36 @@ stop_fake b
 assert_closed "$sp2"
 sandbox_ctl unload "$sp2" inkling-mini
 expect "ctl unload: nothing listening -> exit 1" "$?" 1
+
+# --- llama-term.sh (review finding 12, 2026-12-10): a launcher that finds no terminal ---
+# xdg-terminal-exec exits 1 when no desktop entry's command is on PATH (the helpers run with
+# PATH=/usr/bin). Then the direct terminals are tried, and with none the notice is sent. Stubs
+# under $tmp stand in for the launcher, a terminal and notify-send; each logs how it was called.
+/usr/bin/mkdir -- "$tmp/term"
+for stub in launcher-none launcher-ok term notifier; do
+  case $stub in
+    launcher-none) body='[ "${1:-}" = --print-id ] && exit 1; echo "launched $*" >>"${0%/*}/log"; exit 1' ;;
+    launcher-ok) body='[ "${1:-}" = --print-id ] && { echo t.desktop; exit 0; }; echo "launched $*" >>"${0%/*}/log"' ;;
+    term) body='echo "term $*" >>"${0%/*}/log"' ;;
+    notifier) body='echo "notice $*" >>"${0%/*}/log"' ;;
+  esac
+  printf '#!/usr/bin/bash\n%s\n' "$body" >"$tmp/term/$stub"
+  /usr/bin/chmod 700 -- "$tmp/term/$stub"
+done
+term_run() {
+  : >"$tmp/term/log"
+  sandbox /usr/bin/bash -c '. "$1"; shift; open_terminal "$@"' _ "$root/bin/llama-term.sh" "$@" >/dev/null 2>&1
+  /usr/bin/cat -- "$tmp/term/log"
+}
+expect "term: a launcher that finds no terminal falls through to the first direct terminal" \
+  "$(term_run "$tmp/term/launcher-none" "$tmp/term/notifier" "$tmp/term/absent" "$tmp/term/term" -- journalctl -f)" \
+  "term -e journalctl -f"
+expect "term: no launcher terminal and no direct terminal sends the notice" \
+  "$(term_run "$tmp/term/launcher-none" "$tmp/term/notifier" "$tmp/term/absent" -- journalctl -f)" \
+  "notice -a llama.cpp llama.cpp No terminal emulator found"
+expect "term: a launcher that finds a terminal runs the command through it" \
+  "$(term_run "$tmp/term/launcher-ok" "$tmp/term/notifier" "$tmp/term/term" -- journalctl -f)" \
+  "launched journalctl -f"
 
 # --- Model.js under the QML engine ---
 if QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input "$here/tst_model.qml" >"$tmp/qmltest.log" 2>&1; then
@@ -648,10 +699,64 @@ if grep -qF 'server: (root.info && root.info.servers && root.info.servers[block.
 else
   fail "qml: Panel.qml hands LlamaServer the Repeater's modelData copy"
 fi
-if grep -qF 'readonly property var m: root.mine[index] || modelData' -- "$root/LlamaServer.qml"; then
+# Pin changed 2026-12-10 (review finding 5, owner's pick "Replace", 17:55 CET): the row used to
+# fall back to modelData; with a count model there is no copy, so it falls back to a placeholder.
+if grep -qF 'readonly property var m: root.mine[index] || root.noInstance' -- "$root/LlamaServer.qml" \
+  && ! grep -qE 'modelData' -- "$root/LlamaServer.qml"; then
   pass "qml: a router model row reads the instance by index, not the Repeater's copy"
 else
   fail "qml: LlamaServer.qml hands the model row the Repeater's modelData copy"
+fi
+# Review finding 5: a poll builds new arrays, and a Repeater whose model is a new array rebuilds
+# every delegate. A count model that did not change keeps them (tst_model.qml shows both).
+if grep -qF 'model: root.info && root.info.servers ? root.info.servers.length : 0' -- "$root/Panel.qml" \
+  && grep -qF 'model: root.router && root.ready ? root.mine.length : 0' -- "$root/LlamaServer.qml"; then
+  pass "qml: both Repeaters take a count, so a poll with the same number of rows keeps them"
+else
+  fail "qml: a Repeater takes a fresh array as its model and is rebuilt on every poll"
+fi
+# Review findings 6-9: the widget goes through the Model.js functions tst_model.qml tests
+if grep -qF 'root.gpu = Model.gpuAfter(v)' -- "$root/BarWidget.qml" \
+  && ! grep -qE 'root\.gpu = (v|root\.info)\.gpu' -- "$root/BarWidget.qml"; then
+  pass "qml: every answer sets the GPU sample through Model.gpuAfter (finding 6)"
+else
+  fail "qml: BarWidget.qml keeps a GPU sample past a bar poll"
+fi
+if grep -qF 'visible: !root.locked && Model.canUnload(modelBlock.m)' -- "$root/LlamaServer.qml"; then
+  pass "qml: the unload chip follows Model.canUnload, sleeping models included (finding 7)"
+else
+  fail "qml: LlamaServer.qml offers unload only for loaded and loading models"
+fi
+if grep -qF 'var s = Model.demoState(root.demo)' -- "$root/BarWidget.qml" \
+  && ! grep -qF 'if (root.demo === "") return' -- "$root/BarWidget.qml"; then
+  pass "qml: clearing demo clears the fixture state (finding 8)"
+else
+  fail "qml: BarWidget.qml leaves the fixture state in place when demo is cleared"
+fi
+if grep -qF 'readonly property string dir: Model.localPath(Qt.resolvedUrl(".").toString())' -- "$root/BarWidget.qml" \
+  && grep -qF 'root.dir === "" ?' -- "$root/BarWidget.qml"; then
+  pass "qml: the plugin folder is a decoded local path, and an unusable one is a config error (finding 9)"
+else
+  fail "qml: BarWidget.qml uses the plugin folder URL undecoded"
+fi
+# PR 5 review R2-1: a router's restart may load its startup models, so ctl() asks the guard first
+if grep -qF 'var why = Model.restartBlocked(root.info, port, root.roles, Date.now(), root.infoAt, 2 * pollTimer.interval)' -- "$root/BarWidget.qml"; then
+  pass "qml: restart goes through Model.restartBlocked on a fresh status (R2-1)"
+else
+  fail "qml: BarWidget.qml restarts a router without the swap guard"
+fi
+# PR 5 review R2-7: a demo change also clears the selection and the age of the last answer
+if grep -qF 'root.selected = s.selected' -- "$root/BarWidget.qml" \
+  && grep -qF 'root.infoAt = s.infoAt' -- "$root/BarWidget.qml"; then
+  pass "qml: a demo change clears the selected model and infoAt (R2-7)"
+else
+  fail "qml: BarWidget.qml keeps the selected model or infoAt across a demo change"
+fi
+# PR 5 review R2-6: the placeholder row (key "") never matches the default selection ("")
+if grep -qF 'modelBlock.m.key !== "" && modelBlock.m.key === root.selectedKey' -- "$root/LlamaServer.qml"; then
+  pass "qml: the placeholder row is never drawn as the selected model (R2-6)"
+else
+  fail "qml: LlamaServer.qml can draw the placeholder row as selected"
 fi
 
 # ---- llama-report.sh: per-request history from the journal (fixture on stdin, no journal read) ----
@@ -685,6 +790,20 @@ check "report: warnings and errors counted by class, text never copied" \
   '(.warnings | length) == 1 and .warnings[0].count == 2 and .warnings[0].what == "srv operator()" and .warnings[0].unit == "milos-llama-server-8080" and (.errors | length) == 1 and .errors[0].what == "srv send_error" and .errors[0].count == 1' "$out"
 check "report: unit failures from systemd counted" '.unitFailures == 1' "$out"
 check "report: no markup characters anywhere" 'tostring | test("[<>&]") | not' "$out"
+# Review finding 1 (2026-12-10): on a real journal systemd's "Failed with result" line comes from the
+# user manager, so _SYSTEMD_USER_UNIT is "init.scope" and only USER_UNIT names the unit. A failure
+# of a unit that was not asked for (here an app scope) is not counted. The manager's other lines
+# about the unit (stdin skips journalctl's --grep, so they reach the parser here) count as nothing.
+out=$(printf '%s\n' \
+  '{"_SYSTEMD_USER_UNIT":"init.scope","USER_UNIT":"llama.service","MESSAGE":"llama.service: Main process exited, code=exited, status=1/FAILURE","_PID":"1126","__REALTIME_TIMESTAMP":"1796472500000000"}' \
+  '{"_SYSTEMD_USER_UNIT":"init.scope","USER_UNIT":"llama.service","MESSAGE":"llama.service: Failed with result '"'"'exit-code'"'"'.","_PID":"1126","__REALTIME_TIMESTAMP":"1796472500000000"}' \
+  '{"_SYSTEMD_USER_UNIT":"init.scope","USER_UNIT":"llama.service","MESSAGE":"llama.service: Consumed 1min 2.5s CPU time, 9.1G memory peak.","_PID":"1126","__REALTIME_TIMESTAMP":"1796472500000000"}' \
+  '{"_SYSTEMD_USER_UNIT":"init.scope","USER_UNIT":"app-x-1.scope","MESSAGE":"app-x-1.scope: Failed with result '"'"'timeout'"'"'.","_PID":"1126","__REALTIME_TIMESTAMP":"1796472500000000"}' |
+  TZ=UTC /usr/bin/bash "$report" 7d json - 2>/dev/null)
+check "report: a unit failure logged by the user manager (init.scope) counts for its USER_UNIT" \
+  '.v == 1 and .unitFailures == 1' "$out"
+check "report: the manager's other lines about the unit add no rows, warnings, errors or open requests" \
+  '.rows == [] and .warnings == [] and .errors == [] and .unfinished == 0' "$out"
 txt=$(TZ=UTC /usr/bin/bash "$report" 7d text - <"$fixture" 2>/dev/null)
 if printf '%s\n' "$txt" | grep -qE '^2026-12-05 +Qwen4-35B-A3B-Q4_K_M +3 ' \
   && printf '%s\n' "$txt" | grep -qF 'unfinished requests: 1' && ! printf '%s' "$txt" | grep -q '[<>&]'; then
@@ -696,6 +815,15 @@ fi
 out=$(TZ=UTC /usr/bin/bash "$report" 7d json - </dev/null 2>/dev/null)
 check "report: an empty journal gives an empty report, not an error" \
   '.v == 1 and .rows == [] and .unfinished == 0 and .warnings == [] and .errors == [] and .unitFailures == 0' "$out"
+# Review finding 2 (2026-12-10): input over the 64 MiB cap gives the documented report with
+# capped: true, not {"error": "report failed"} (the cut used to end the pipeline with SIGPIPE).
+capline='{"MESSAGE":"'$(printf 'x%.0s' {1..1000})'"}'
+out=$(/usr/bin/yes -- "$capline" | /usr/bin/head -c 70000000 | TZ=UTC /usr/bin/bash "$report" 7d json - 2>/dev/null)
+check "report: input over 64 MiB gives the report with capped: true" \
+  '.v == 1 and .capped == true and .rows == [] and .unitFailures == 0' "$out"
+txt=$(/usr/bin/yes -- "$capline" | /usr/bin/head -c 70000000 | TZ=UTC /usr/bin/bash "$report" 7d text - 2>/dev/null)
+expect "report: the text report says the input was capped" \
+  "$(printf '%s\n' "$txt" | grep -cxF 'INPUT CAPPED at 64 MiB: this report is incomplete')" 1
 for bad in "" "7" "7w" "1000d" "0d" "today;id" "-1h" "1h 2h"; do
   out=$(/usr/bin/bash "$report" "$bad" json - </dev/null 2>/dev/null)
   check "report: bad period '${bad:0:16}' refused" '.error == "invalid period"' "$out"

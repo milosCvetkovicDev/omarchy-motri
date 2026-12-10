@@ -36,8 +36,10 @@ is started through a transient unit that runs `~/.local/bin/qwen4-server`; see
 - At these paths: `/usr/bin/bash`, `curl`, `jq`, `ss`, `systemctl`, `systemd-run`, `journalctl`,
   `timeout`, `head` and `cat` (all under `/usr/bin`).
 - Optional, also under `/usr/bin`: `nvidia-smi` for the GPU row, `wl-copy` for the copy buttons, `xdg-open` for the web
-  UI, `notify-send`, and a terminal for the logs (`xdg-terminal-exec`, or ghostty, alacritty, kitty
-  or foot).
+  UI, `notify-send`, and a terminal for the logs. The helpers run with `PATH=/usr/bin`, so the
+  terminal itself must be under `/usr/bin` too: `xdg-terminal-exec` is used when it finds a
+  terminal there, else the first of `ghostty`, `alacritty`, `kitty` and `foot`; with none of them
+  a notification says so.
 
 ## Install
 
@@ -63,18 +65,28 @@ It shows the incoming diff and asks before it applies it.
 
 ## What it shows
 
-Bar: a brain icon plus, by priority, a generating model's name and live tokens/s, `switching`,
-`prompt` / `loading` / `starting`, the loaded model's name, or nothing but the icon while no model
-is in memory. `?` when the helper fails or a port answers but not as a llama-server. When two
-models hold GPU memory at once the label shows `+1` in the urgent color.
+Bar: a brain icon plus, by priority:
+
+- a generating model's short name and live tokens/s (`<name> gen` while the rate is not known);
+- `switch failed` (in the urgent color) or `switching`;
+- a model's short name with `prompt` (it reads the prompt), `loading` or `starting`;
+- the short name of the model in GPU memory (`ready` if it has none), plus `+1` in the urgent
+  color when two models hold GPU memory at once;
+- `failed` when a single-model server's unit failed;
+- `?` when the helper fails, a port answers but not as a llama-server, or any port's state is not
+  known (the cases are listed under [Swap guard](#swap-guard));
+- otherwise nothing but the icon: no model is in memory.
+
+A short name is the part of the model name after the last `/`, at most 16 characters.
 Left click opens the panel, middle click opens the first ready server's web UI, right click
 refreshes. The tooltip has one line per server.
 
 Panel, one block per server:
 
 - state, build, the systemd unit and whether the listening process runs in it;
-- for a router: its models (the first 16) with their status and `load` or `unload` (the chip reads
-  `load · replaces qwen4` while another model holds the GPU);
+- for a router: up to 16 of its models (those that hold the GPU first) with their status, `load`
+  and `unload` (the chip reads `load · replaces qwen4` while another model holds the GPU; a
+  sleeping model offers both);
 - for each loaded model: alias and file, context size, slots, reasoning levels, inputs, average
   prompt and generation speed, token totals, running and waiting requests, peak context use
   (needs `llama-server --metrics`; a server started with `--api-key` answers 401 to the data
@@ -83,10 +95,12 @@ Panel, one block per server:
 
 Below the servers: the endpoint of the selected model (`use` picks one) with copy buttons for the
 URL, an OpenAI env block, an Anthropic-compatible env block, a `curl` example and a TypeScript
-(`openai` SDK) example; the first NVIDIA GPU (VRAM, utilisation, temperature, power).
+(`openai` SDK) example; the first NVIDIA GPU (VRAM, utilisation, temperature, power), read only
+while the panel is open, so it appears with the first poll after the panel opens.
 
 Live tokens/s comes from `/slots`. Without it (`--no-slots`, an API key, or an answer over
-1 MiB) the bar shows `generating` from the metrics, or only `ready`, and never claims `idle`.
+1 MiB) the bar shows `<name> gen` while the metrics count a running request and the name alone
+otherwise; the panel says `generating` or `ready`, never `idle`.
 
 ## Settings
 
@@ -113,9 +127,12 @@ polling never loads or wakes a model. Loads and unloads happen only on a click.
 The model list counts as known only when `GET /models` answered 200 with a `data` array
 (`modelsState` `ok`). `modelsTotal` is the number of entries the router reported, before the cap
 of 16 and before entries with an id outside the identifier rule are dropped, so a list the widget
-shows only in part is visible as `modelsTotal` larger than the list. A status outside the known
-set (`unloaded`, `loading`, `loaded`, `sleeping`, `downloading`, `incomplete`) is kept as
-`unknown`, never dropped.
+shows only in part is visible as `modelsTotal` larger than the list. Within the cap, models that
+hold the GPU (loaded, loading, sleeping) or have an unknown status are listed first, the others
+fill the rest, and the list keeps the router's order. `modelsOmitted` counts the entries left out
+(`count`) and how many of them hold the GPU (`holding`) or have an unknown status (`unknown`). A
+status outside the known set (`unloaded`, `loading`, `loaded`, `sleeping`, `downloading`,
+`incomplete`) is kept as `unknown`, never dropped.
 
 Sleeping (`--sleep-idle-seconds`): `/health`, `/props`, `/models` and `/metrics` do not wake a
 sleeping server, `/slots` does. A single-model server whose `/props` says it sleeps is therefore
@@ -144,8 +161,9 @@ on the bar until it is dismissed in the panel.
 The guard fails closed. While any configured port's state is not fully known, every start and
 load is refused with a message: a port that timed out, was not asked (`skipped`, the helper's
 time budget ran out), answered with an error or not as llama-server, answered without saying
-whether it is a router, a router whose model list did not answer, is incomplete or has a model
-in an unknown status, a router still starting, a service port not seen this session that is
+whether it is a router, a router whose model list did not answer, does not add up (listed plus
+left out is not the router's count), has a model in an unknown status, or left out a model that
+holds the GPU, a router still starting, a service port not seen this session that is
 starting, or a stopped server whose unit state could not be read or is still stopping. Such a port is shown as unknown, never as busy or as a second model.
 A click is also refused, and a fresh poll started, when the last status is older than two poll
 intervals.
@@ -157,7 +175,11 @@ target by hand.
 
 It runs only on a click, one action at a time; a second click while one runs is ignored. A holder
 the widget cannot stop (a server started outside any known unit) blocks the switch with a message
-instead of being worked around. Starting a router loads nothing, so it needs no switch. The role
+instead of being worked around. Starting a router is planned like any start, because its preset
+can load a model on startup (`load-on-startup`), which the widget cannot see in advance. For the
+same reason, restarting a router is refused, with a message, while a model on another port holds
+the GPU or another port's state is not known, or while the last status is not fresh; its own
+models do not count, since they stop with it. Restarting a single server keeps its own model. The role
 of a port is known when it answers ready with a role now, when it is on the widget's transient
 unit (always a single-model server: the control script can only run the fixed qwen4 script
 there), or when a port mapped to a service unit in `units` answered with a role earlier in this
@@ -312,7 +334,8 @@ unit state and listening sockets, read-only.
 `inkling-loading`, `inkling-idle`, `switching`, `two-models`, `helper-error`, `unknown-port`,
 `plan-blocked`, `switch-failed`; the tool renders the bar only, not the panel) to
 `/tmp/llama-v2-look/<state>.png` with `omarchy agent look plugin <dir> --set demo=<state>`; a demo
-widget starts no process and ignores clicks.
+widget starts no process and ignores clicks. Setting `demo` back to an empty string drops the
+fixture and polls again.
 
 ## Removing
 

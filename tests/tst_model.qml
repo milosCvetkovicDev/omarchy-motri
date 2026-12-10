@@ -306,13 +306,22 @@ TestCase {
   }
 
   function test_plan_router_start_needs_no_gpu() {
-    // (d) a router seen this session: its start loads no model, qwen4 stays
+    // Pin changed 2026-12-10 (review finding 3, owner's pick "Switch"): llama.cpp b12977 loads the
+    // models a preset marks load-on-startup when the router starts, so a router start while qwen4
+    // holds the GPU is a switch like any other start
     var info = Model.validate(raw([single(8080), router(9931, [], { server: "off", role: null, unitState: "inactive",
                                                                      models: null })]))
     var p = Model.plan(info, { action: "start", port: 9931 }, { "9931": "router" })
     compare(p.blocked, "")
-    compare(p.switching, false)
-    compare(p.steps, [{ action: "start", port: 9931, model: "" }])
+    compare(p.switching, true)
+    compare(p.steps, [{ action: "stop", port: 8080, model: "" }, { action: "start", port: 9931, model: "" }])
+    compare(Model.chipLabel(p, "start"), "start · replaces qwen4")
+    // with nothing on the GPU it stays a plain start
+    var free = Model.validate(raw([off8080(), router(9931, [], { server: "off", role: null, unitState: "inactive",
+                                                                 models: null })]))
+    var pf = Model.plan(free, { action: "start", port: 9931 }, { "9931": "router" })
+    compare(pf.switching, false)
+    compare(pf.steps, [{ action: "start", port: 9931, model: "" }])
     // one seen as a single server this session needs the switch
     compare(Model.plan(info, { action: "start", port: 9931 }, { "9931": "single" }).steps,
             [{ action: "stop", port: 8080, model: "" }, { action: "start", port: 9931, model: "" }])
@@ -439,6 +448,46 @@ TestCase {
                                                modelsTotal: null, models: null })], {}, "router port answers 503")
     var p = startBlocked([off8080(), router(9931, [], { modelsState: "unavailable", modelsTotal: null })], {}, "msg")
     verify(p.blocked.indexOf("9931") >= 0, p.blocked)
+  }
+
+  // Review finding 4 (2026-12-10): a router with more models than the helper lists. The helper
+  // lists every model that holds the GPU or has an unknown status first and reports the rest in
+  // modelsOmitted; only a left-out model that holds the GPU or whose status is unknown blocks.
+  function test_router_list_with_left_out_models() {
+    var two = [m("a", "loaded"), m("b", "unloaded")]
+    function rs(omitted, total) {
+      return Model.validate(raw([off8080(), router(9931, two, { modelsTotal: total === undefined ? 5 : total,
+                                                                  modelsOmitted: omitted })]))
+    }
+    var ok = rs({ count: 3, holding: 0, unknown: 0 })
+    compare(ok.servers[1].modelsOmitted, { count: 3, holding: 0, unknown: 0 }, "kept by validation")
+    compare(Model.unknownWhy(ok.servers[1], {}), "", "left-out models that hold nothing")
+    var p = Model.plan(ok, { action: "load", port: 9931, model: "b" }, {})
+    compare(p.blocked, "")
+    compare(p.steps, [{ action: "unload", port: 9931, model: "a" }, { action: "load", port: 9931, model: "b" }])
+    compare(Model.plan(ok, { action: "start", port: 8080 }, {}).blocked, "")
+    var held = rs({ count: 3, holding: 1, unknown: 0 })
+    compare(Model.unknownWhy(held.servers[1], {}), "a model it does not list holds the GPU")
+    startBlocked([off8080(), router(9931, two, { modelsTotal: 5, modelsOmitted: { count: 3, holding: 1, unknown: 0 } })],
+                 {}, "a left-out holder")
+    compare(Model.unknownWhy(rs({ count: 3, holding: 0, unknown: 2 }).servers[1], {}), "a model has an unknown status")
+    // counts that do not add up, or a malformed field, mean an incomplete list
+    compare(Model.unknownWhy(rs({ count: 2, holding: 0, unknown: 0 }).servers[1], {}), "its model list is incomplete")
+    compare(rs(null).servers[1].modelsOmitted, null, "null: no field")
+    compare(Model.unknownWhy(rs(null).servers[1], {}), "its model list is incomplete", "null, 2 of 5 listed")
+    // PR 5 review R2-4: a field that is there but malformed fails closed, even when the count adds up
+    var bad = ["3", { count: 3 }, { count: 3, holding: -1, unknown: 0 }, { count: 3, holding: 0.5, unknown: 0 },
+               { count: 3, holding: 2, unknown: 2 }, { count: "3", holding: 0, unknown: 0 }, { count: 0, holding: 1, unknown: 0 }]
+    for (var i = 0; i < bad.length; i++) {
+      var s = rs(bad[i]).servers[1]
+      compare(s.modelsOmitted, { invalid: true }, JSON.stringify(bad[i]))
+      compare(Model.unknownWhy(s, {}), "its model list is incomplete", JSON.stringify(bad[i]))
+      compare(Model.unknownWhy(rs(bad[i], 2).servers[1], {}), "its model list is incomplete",
+              JSON.stringify(bad[i]) + " with every entry listed")
+    }
+    // without the field, a complete list still needs nothing more
+    compare(Model.unknownWhy(rs(undefined, 2).servers[1], {}), "")
+    compare(Model.unknownWhy(rs(null, 2).servers[1], {}), "")
   }
 
   function test_plan_blocks_on_unknown_port_states() {
@@ -881,6 +930,105 @@ TestCase {
       required property var modelData
       required property int index
     }
+  }
+
+  // PR 5 review R2-1 (2026-12-10): restarting a router may load its startup models, so it is
+  // refused while a model on another port holds the GPU or another port's state is not known.
+  // A single server's restart reloads only the model it already holds.
+  function test_restart_blocked() {
+    var held = Model.validate(raw([single(8080), router(9931, [m("inkling-mini", "unloaded")])]))
+    var why = Model.restartBlocked(held, 9931, {})
+    verify(why.indexOf("port 8080") >= 0 && why.indexOf("Nothing was changed") >= 0, why)
+    compare(Model.restartBlocked(held, 8080, {}), "", "a single server's restart")
+    var own = Model.validate(raw([off8080(), router(9931, [m("inkling-mini", "loaded")])]))
+    compare(Model.restartBlocked(own, 9931, {}), "", "the router's own models go with the restart")
+    var otherRouter = Model.validate(raw([router(9931, [m("a", "unloaded")]), router(9940, [m("b", "sleeping")])]))
+    verify(Model.restartBlocked(otherRouter, 9931, {}).indexOf("port 9940") >= 0, "a sleeping model elsewhere holds")
+    var unknownOther = Model.validate(raw([single(8080, { server: "timeout", role: null }),
+                                           router(9931, [m("a", "unloaded")])]))
+    verify(Model.restartBlocked(unknownOther, 9931, {}).indexOf("Port 8080") >= 0, "another port not known")
+    var ownListOdd = Model.validate(raw([off8080(), router(9931, [m("a", "hibernating")])]))
+    compare(Model.restartBlocked(ownListOdd, 9931, {}), "", "the router's own unknown list does not block its restart")
+    compare(Model.restartBlocked(null, 9931, {}), "no status yet")
+    compare(Model.restartBlocked(held, 1234, {}), "invalid target")
+    // like a start, a router's restart is decided on a fresh status only
+    var stale = "The status is not fresh; checking again. Click once more in a moment."
+    compare(Model.restartBlocked(own, 9931, {}, 100000, 50000, 10000), stale, "old status")
+    compare(Model.restartBlocked(own, 9931, {}, 100000, 0, 10000), stale, "no full answer yet")
+    compare(Model.restartBlocked(own, 9931, {}, 100000, 95000, 10000), "", "fresh status")
+    compare(Model.restartBlocked(held, 8080, {}, 100000, 50000, 10000), "", "a single server needs no fresh status")
+  }
+
+  // Review finding 6 (2026-12-10): only a full answer carries a GPU sample; any other answer clears
+  // it, so a panel reopened after bar polls never shows an old reading
+  function test_gpu_after_an_answer() {
+    var g = { name: "GPU", mem_used_mib: 1, mem_total_mib: 2, util_pct: 0, temp_c: 40, power_w: 5 }
+    var full = Model.validate({ v: 3, mode: "full", servers: [], gpu: g })
+    compare(Model.gpuAfter(full), full.gpu)
+    verify(full.gpu !== null, "a full answer keeps its sample")
+    compare(Model.gpuAfter(Model.validate({ v: 3, mode: "bar", servers: [], gpu: g })), null, "a bar answer clears it")
+    compare(Model.gpuAfter(Model.validate({ error: "helper output too large" })), null, "an error clears it")
+    compare(Model.gpuAfter(null), null)
+  }
+
+  // Review finding 7 (2026-12-10): every router model that holds the GPU can be unloaded, a
+  // sleeping one included; a single server or a model that holds nothing cannot
+  function test_can_unload() {
+    var ins = Model.instances(Model.validate(raw([single(8080), router(9931, [m("a", "loaded"), m("b", "loading"),
+                                                   m("c", "sleeping"), m("d", "unloaded"), m("e", "downloading"),
+                                                   m("f", "hibernating")])])), {})
+    var got = {}
+    for (var i = 0; i < ins.length; i++) got[ins[i].key] = Model.canUnload(ins[i])
+    compare(got, { "8080": false, "9931/a": true, "9931/b": true, "9931/c": true, "9931/d": false,
+                   "9931/e": false, "9931/f": false })
+    compare(Model.canUnload(null), false)
+    compare(Model.canUnload({ kind: "router", entry: null }), false)
+  }
+
+  // Review finding 8 (2026-12-10): clearing demo clears the fixture state instead of keeping it
+  function test_demo_state() {
+    var on = Model.demoState("two-models")
+    verify(on.info.servers.length === 2 && on.gpu !== null, "a fixture brings its state")
+    compare(on.flash, "")
+    var off = Model.demoState("")
+    compare(off, { info: null, gpu: null, rates: {}, samples: {}, roles: {}, swap: null, flash: "", updatedAt: "",
+                   selected: "", infoAt: 0 })
+    compare([on.selected, on.infoAt], ["", 0], "PR 5 review R2-7: a fixture starts with nothing selected")
+    compare(Model.demoState("no-such-fixture").info.error, "helper output too large", "unknown name: the helper-error look")
+    compare(Model.demoState("plan-blocked").flash === "", false, "the plan-blocked fixture says why")
+  }
+
+  // Review finding 9 (2026-12-10): the plugin folder as a path. Qt hands it over as a URL in which
+  // a "%" in a folder name is encoded as %25 (seen with Qt 6.12.1), so the path is decoded.
+  function test_local_path() {
+    compare(Model.localPath("file:///tmp/a b é%2541/"), "/tmp/a b é%41")
+    compare(Model.localPath("file:///tmp/a%20b/"), "/tmp/a b")
+    compare(Model.localPath("file:///home/u/.config/omarchy/plugins/milos.llama"), "/home/u/.config/omarchy/plugins/milos.llama")
+    // PR 5 review R2-8: the root and a path that starts with "//" (a host in disguise) are refused
+    compare(Model.localPath("file:///"), "")
+    compare(Model.localPath("file:////host/share/"), "")
+    compare(Model.localPath("file:///tmp/%E0%A4%A/"), "", "malformed escape")
+    compare(Model.localPath("file:///tmp/a%0Ab/"), "", "a control character")
+    compare(Model.localPath("qrc:/plugin/"), "", "not a local file")
+    compare(Model.localPath("file://host/share/"), "", "a remote host")
+    compare(Model.localPath(""), "")
+    compare(Model.localPath(null), "")
+  }
+
+  // Review finding 5 (2026-12-10): each poll builds new arrays. A Repeater whose model is an array
+  // rebuilds every delegate when it gets a new one; a count that did not change keeps them.
+  property var rows: [{ n: 1 }, { n: 2 }]
+  Repeater { id: arrayRep; model: rows; Item {} }
+  Repeater { id: countRep; model: rows.length; Item {} }
+
+  function test_repeater_count_model_keeps_delegates() {
+    var byArray = arrayRep.itemAt(0), byCount = countRep.itemAt(0)
+    verify(byArray !== null && byCount !== null)
+    rows = [{ n: 3 }, { n: 4 }]
+    verify(arrayRep.itemAt(0) !== byArray, "a new array rebuilds the delegates")
+    verify(countRep.itemAt(0) === byCount, "the same count keeps them")
+    rows = [{ n: 5 }]
+    compare(countRep.count, 1, "a different count still follows")
   }
 
   function test_repeater_delegates_index_the_original() {

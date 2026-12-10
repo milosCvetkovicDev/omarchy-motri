@@ -29,6 +29,10 @@ Column {
   readonly property bool locked: host === null || host.ctlBusy || host.swapping
   readonly property string st: Model.serverState(server)
   readonly property var mine: instances.filter(function(x) { return server !== null && x.port === server.port })
+  // what a model row shows while its index is past a list that just got shorter: nothing to act on
+  readonly property var noInstance: ({ key: "", port: 0, kind: "router", model: "", name: "", state: "unknown",
+                                       holds: false, server: null, slots: null, metrics: null, props: null,
+                                       entry: { id: "", status: "unknown", failed: false, exitCode: null } })
 
   readonly property var roles: host ? host.roles : ({})
   // why this port's GPU use is not known ("" when it is); unknown blocks every start and load
@@ -146,15 +150,15 @@ Column {
 
   // ── Router: its models ─────────────────────────────────────
   Repeater {
-    model: root.router && root.ready ? root.mine : []
+    // a count, not the array: every poll builds a new array, which would rebuild each row
+    model: root.router && root.ready ? root.mine.length : 0
 
     delegate: Column {
       id: modelBlock
-      required property var modelData
       required property int index
-      // the instance itself (modelData is a copy that loses its arrays); the copy only covers
-      // the moment between a shorter list arriving and this row being removed
-      readonly property var m: root.mine[index] || modelData
+      // the instance itself by index; the placeholder only covers the moment between a shorter
+      // list arriving and this row being removed
+      readonly property var m: root.mine[index] || root.noInstance
       readonly property bool loaded: m.entry.status === "loaded"
       width: root.width
       spacing: Style.space(4)
@@ -183,7 +187,7 @@ Column {
             width: Math.min(implicitWidth, modelBlock.width - actions.implicitWidth - Style.space(150))
             textFormat: Text.PlainText
             text: modelBlock.m.model
-            color: modelBlock.m.key === root.selectedKey ? root.accent : root.fg
+            color: modelBlock.m.key !== "" && modelBlock.m.key === root.selectedKey ? root.accent : root.fg
             font.family: root.fontFamily
             font.pixelSize: root.fontSize
             elide: Text.ElideMiddle
@@ -228,7 +232,7 @@ Column {
           }
 
           LlamaChip {
-            visible: !root.locked && (modelBlock.m.entry.status === "loaded" || modelBlock.m.entry.status === "loading")
+            visible: !root.locked && Model.canUnload(modelBlock.m)
             text: "unload"
             fg: root.fg
             accent: root.urgent

@@ -25,7 +25,8 @@
 #   sleeping server; /health, /props, /models and /metrics are);
 # - modelsState is "ok" only when /models answered 200 with a "data" array; modelsTotal is the
 #   router's own count (before the cap of 16 and before dropping ids outside the ident rule);
-#   a status outside the known set is "unknown";
+#   models that hold the GPU or have an unknown status are listed first, and modelsOmitted counts
+#   the entries left out ({count, holding, unknown}); a status outside the known set is "unknown";
 # - a port not asked because the shared HTTP budget ran out is "skipped", a real timeout "timeout".
 #
 # Safety, following the Omarchy plugin marketplace review rules (see README.md, "Security"):
@@ -122,25 +123,40 @@ readonly JQ_PROPS='
                   else [] end)
   } else null end'
 
-# GET /models of a router -> {total, list}: total is the router's own count of entries; list is
-# the first MAX_MODELS entries, ids through ident (an entry with a bad id is skipped), duplicates
-# dropped, a status outside the closed set kept as "unknown". No output (the list is not known)
-# unless the answer is an object with a "data" array.
+# GET /models of a router -> {total, list, omitted}: total is the router's own count of entries;
+# list holds at most MAX_MODELS entries with an id that passes ident (first occurrence of each id),
+# a status outside the closed set kept as "unknown". The models that hold the GPU (loaded,
+# loading, sleeping) or whose status is unknown are taken first, the rest fill the list up, and
+# the list keeps the router's order. omitted counts every entry left out (past the cap, a bad id,
+# not an object, a duplicate) and how many of those hold the GPU or have an unknown status: the
+# swap guard needs those to be zero. No output (the list is not known) unless the answer is an
+# object with a "data" array.
 readonly JQ_MODELS='
+  def holds: IN("loaded", "loading", "sleeping");
   if type == "object" and (.data | type) == "array" then .data else empty end
   | . as $d
+  | [range(0; $d | length) as $i | $d[$i] as $e
+     | if ($e | type) == "object" then
+         ($e.status | if type == "object" then . else {} end) as $s
+         | {i: $i, id: ($e.id | ident),
+            status: ($s.value | if type == "string" and IN("unloaded", "loading", "loaded",
+                       "sleeping", "downloading", "incomplete") then . else "unknown" end),
+            failed: ($s.failed == true),
+            exitCode: ($s.exit_code | if type == "number" and . == floor and . >= -255
+                         and . <= 255 then . else null end)}
+       else {i: $i, id: null, status: "unknown"} end] as $all
+  | (reduce $all[] as $x ({seen: {}, ok: []};
+       if $x.id == null or .seen[$x.id] == true then . else .seen[$x.id] = true | .ok += [$x] end)).ok as $valid
+  | ($valid | map(select(.status | holds or . == "unknown"))) as $first
+  | ($valid | map(select(.status | (holds or . == "unknown") | not))) as $rest
+  | ($first[0:$max] + $rest[0:([$max - ($first | length), 0] | max)] | sort_by(.i)) as $list
+  | ($list | map(.i)) as $listed
+  | ($all | map(select(.i | IN($listed[]) | not))) as $left
   | {total: ($d | length),
-     list: (reduce ($d[0:$max][]
-                    | select(type == "object")
-                    | (.status | if type == "object" then . else {} end) as $s
-                    | {id: (.id | ident),
-                       status: ($s.value | if type == "string" and IN("unloaded", "loading", "loaded",
-                                  "sleeping", "downloading", "incomplete") then . else "unknown" end),
-                       failed: ($s.failed == true),
-                       exitCode: ($s.exit_code | if type == "number" and . == floor and . >= -255
-                                    and . <= 255 then . else null end)}
-                    | select(.id != null)) as $m
-            ([]; if any(.[]; .id == $m.id) then . else . + [$m] end))}'
+     list: [$list[] | {id, status, failed, exitCode}],
+     omitted: {count: ($left | length),
+               holding: ($left | map(select(.status | holds)) | length),
+               unknown: ($left | map(select(.status == "unknown")) | length)}}'
 
 fail_json() {
   "$JQ" -n -c --arg e "$1" '{error: $e}'
@@ -331,7 +347,7 @@ probe() {
   local port=$1 rc server role=null build=null props=null metrics=null slots=null
   local metrics_state=unavailable slots_state=unavailable models=null models_state=unavailable
   local props_state=unavailable sleeping=false
-  local models_total=null listing details id enc n q
+  local models_total=null models_omitted=null listing details id enc n q
   BASE="http://127.0.0.1:$port"
 
   # /health is public: 200 {"status":"ok"} when ready, 503 while loading
@@ -387,6 +403,7 @@ probe() {
         [ -n "$listing" ] || models_state=unavailable
         if [ -n "$listing" ]; then
           models_total=$(printf '%s' "$listing" | "$JQ" -c '.total')
+          models_omitted=$(printf '%s' "$listing" | "$JQ" -c '.omitted')
           details='{}'
           n=0
           while IFS=$'\t' read -r id enc; do
@@ -408,6 +425,7 @@ probe() {
       fi
       [ -n "$models" ] || models=[]
       [ -n "$models_total" ] || models_total=null
+      [ -n "$models_omitted" ] || models_omitted=null
     elif [ "$role" = '"single"' ]; then
       # ---- single-model server; /slots would wake a sleeping one, /metrics does not ----
       get_metrics ""
@@ -429,10 +447,12 @@ probe() {
     --arg metricsState "$metrics_state" --arg slotsState "$slots_state" --arg propsState "$props_state" \
     --argjson metrics "$metrics" --argjson slots "$slots" --argjson props "$props" \
     --arg modelsState "$models_state" --argjson modelsTotal "$models_total" --argjson models "$models" \
+    --argjson modelsOmitted "$models_omitted" \
     '{port: $port, server: $server, role: $role, build: $build, unit: $unit, unitKind: $unitKind,
       unitState: $unitState, owner: (if $owner == "" then null else $owner end), ownerSeen: $ownerSeen,
       propsState: $propsState, metricsState: $metricsState, slotsState: $slotsState, metrics: $metrics,
-      slots: $slots, props: $props, modelsState: $modelsState, modelsTotal: $modelsTotal, models: $models}'
+      slots: $slots, props: $props, modelsState: $modelsState, modelsTotal: $modelsTotal, models: $models,
+      modelsOmitted: $modelsOmitted}'
 }
 
 servers=''

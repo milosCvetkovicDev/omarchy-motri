@@ -208,6 +208,19 @@ function vModel(m) {
   }
 }
 
+// The router entries the helper left out of its list: {count, holding, unknown} as whole numbers
+// that add up; null when the helper sent none (then the list counts as complete only when it
+// holds every entry); {invalid: true} when it sent something else, which fails closed
+function vOmitted(x) {
+  if (x === undefined || x === null) return null
+  if (!isObject(x)) return { invalid: true }
+  function whole(v) { return typeof v === "number" && v === Math.floor(v) && v >= 0 && v <= 1e6 ? v : null }
+  var r = { count: whole(x.count), holding: whole(x.holding), unknown: whole(x.unknown) }
+  if (r.count === null || r.holding === null || r.unknown === null || r.holding + r.unknown > r.count)
+    return { invalid: true }
+  return r
+}
+
 // One server object of the helper's answer, or null when its port is not a valid integer
 function validateServer(o) {
   if (!isObject(o)) return null
@@ -234,6 +247,7 @@ function validateServer(o) {
     props: vProps(o.props),
     modelsState: oneOf(o.modelsState, ENDPOINT_STATE, "unavailable"),
     modelsTotal: num(o.modelsTotal, 0, 1e6),
+    modelsOmitted: vOmitted(o.modelsOmitted),
     models: null
   }
   if (r.role === "router" && Array.isArray(o.models)) {
@@ -344,10 +358,14 @@ function roleKnown(s, hints) {
   return !!(hints && has(hints, k) && (hints[k] === "router" || hints[k] === "single"))
 }
 
-// Why a ready router's model list cannot be trusted ("" when it is complete and every status known)
+// Why a ready router's model list cannot be trusted ("" when every entry is listed or counted as
+// left out, nothing left out holds the GPU, and every status is known)
 function routerListWhy(s) {
   if (s.modelsState !== "ok" || !Array.isArray(s.models)) return "its model list did not answer"
-  if (s.modelsTotal !== s.models.length) return "its model list is incomplete"
+  var left = s.modelsOmitted || { count: 0, holding: 0, unknown: 0 }
+  if (left.invalid || s.modelsTotal !== s.models.length + left.count) return "its model list is incomplete"
+  if (left.holding > 0) return "a model it does not list holds the GPU"
+  if (left.unknown > 0) return "a model has an unknown status"
   for (var i = 0; i < s.models.length; i++)
     if (s.models[i].status === "unknown") return "a model has an unknown status"
   return ""
@@ -426,6 +444,34 @@ function holders(info, hints) {
   return instances(info, hints).filter(function(x) { return x.holds })
 }
 
+// Whether a model row offers "unload": a router model that holds the GPU, a sleeping one included
+// (it reloads on its next request, so it is unloaded like a loaded one)
+function canUnload(inst) {
+  return !!inst && inst.kind === "router" && isObject(inst.entry) && HOLD_MODEL.indexOf(inst.entry.status) >= 0
+}
+
+// The GPU sample to show after an answer: only a full answer carries one, and any other answer
+// (a bar poll, an error) clears it, so the panel never shows an old reading
+function gpuAfter(v) {
+  return isObject(v) && v.error === undefined && v.mode === "full" && v.gpu !== undefined ? v.gpu : null
+}
+
+// The plugin folder as a local path, from Qt.resolvedUrl("."): "" unless it is a file URL without
+// a host whose decoded path has no control character. Qt encodes a "%" in a folder name as %25.
+// The root and a path that starts with "//" (a host in disguise) are refused.
+function localPath(url) {
+  if (typeof url !== "string" || url.indexOf("file:///") !== 0) return ""
+  var p
+  try {
+    p = decodeURIComponent(url.slice("file://".length))
+  } catch (e) {
+    return ""
+  }
+  if (p.replace(CONTROL, "") !== p || p.indexOf("//") === 0) return ""
+  p = p.replace(/\/$/, "")
+  return p.length > 1 ? p : ""
+}
+
 function serverOf(info, port) {
   if (!info || !Array.isArray(info.servers)) return null
   for (var i = 0; i < info.servers.length; i++) if (info.servers[i].port === port) return info.servers[i]
@@ -497,10 +543,9 @@ function plan(info, target, hints) {
       + " first, or start it while nothing is loaded. Nothing was changed.")
   }
 
-  // Starting a router loads nothing; starting a single server does
-  if (target.action === "start" && roleFor(srv, hints) === "router")
-    return { steps: [last], switching: false, blocked: "", label: "start " + name, frees: [] }
-
+  // Every start may load a model: a single server loads its own, and a router loads the models its
+  // preset marks load-on-startup (llama.cpp b12977, server_models::load_startup_models), which the
+  // widget cannot see before the start. So a start, of a router too, releases the holders first.
   var steps = []
   var frees = []   // what the release steps take off the GPU, for the chip's label
   for (var h = 0; h < hs.length; h++) {
@@ -528,6 +573,30 @@ function plan(info, target, hints) {
     frees: frees,
     label: switching ? "switch to " + name : (target.action === "load" ? "load " : "start ") + name
   }
+}
+
+// Why "restart" on a port is refused ("" when it may run). A single server's restart reloads only
+// the model it already holds. A router's restart may load the models its preset marks
+// load-on-startup (see plan()), so it waits until nothing on another port holds the GPU and every
+// other port's state is known. Its own models go down with it, so they do not count. Given `now`,
+// a router's restart is decided on a fresh status only, as startSwap() decides a start.
+function restartBlocked(info, port, hints, now, infoAt, maxAgeMs) {
+  if (!info || info.error || !Array.isArray(info.servers)) return "no status yet"
+  var srv = serverOf(info, port)
+  if (!srv) return "invalid target"
+  if (roleFor(srv, hints) !== "router") return ""
+  if (now !== undefined && (typeof infoAt !== "number" || !(infoAt > 0) || now - infoAt > maxAgeMs))
+    return "The status is not fresh; checking again. Click once more in a moment."
+  var unknown = unknownPorts(info, hints).filter(function(u) { return u.port !== srv.port })
+  if (unknown.length > 0)
+    return "Port " + unknown[0].port + " " + unknown[0].why
+      + ", so what holds the GPU is not known. Nothing was changed; try again in a moment."
+  var hs = holders(info, hints).filter(function(x) { return x.port !== srv.port })
+  if (hs.length === 0) return ""
+  var h0 = hs[0]
+  return (h0.kind === "router" ? "Unload " : "Stop ") + (h0.name || "the server") + " on port " + h0.port
+    + " first: restarting the router on port " + srv.port + " may load its startup models."
+    + " Nothing was changed."
 }
 
 // Has a release step taken effect in this poll? Only what the poll shows counts: a port or a
@@ -992,4 +1061,17 @@ function demo(name) {
   out.flash = name === "plan-blocked"
     ? plan(validate(out.raw), { action: "start", port: 8080 }, {}).blocked : ""
   return out
+}
+
+// The widget state for a demo name: "" (demo cleared) is the state before the first poll, so no
+// fixture stays on screen; an unknown name shows the helper-error look. Neither keeps the
+// selected model or the age of the last full answer.
+function demoState(name) {
+  if (name === "")
+    return { info: null, gpu: null, rates: {}, samples: {}, roles: {}, swap: null, flash: "", updatedAt: "",
+             selected: "", infoAt: 0 }
+  var d = demo(name) || demo("helper-error")
+  var info = validate(d.raw)
+  return { info: info, gpu: gpuAfter(info), rates: d.rates, samples: {}, roles: {}, swap: d.swap,
+           flash: plain(d.flash || "", 160), updatedAt: "12:00:00", selected: "", infoAt: 0 }
 }

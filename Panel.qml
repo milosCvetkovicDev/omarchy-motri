@@ -188,11 +188,12 @@ Panel {
 
           // ── One block per server ────────────────────────────────
           Repeater {
-            model: root.info && root.info.servers ? root.info.servers : []
+            // a count, not the array: every poll builds a new array, which would rebuild each
+            // block; an unchanged count keeps them and the bindings below pick up the new data
+            model: root.info && root.info.servers ? root.info.servers.length : 0
 
             delegate: Column {
               id: block
-              required property var modelData
               required property int index
               width: content.width
               spacing: Style.space(10)
@@ -203,8 +204,8 @@ Panel {
 
               LlamaServer {
                 width: block.width
-                // not block.modelData: that is a copy whose nested arrays are no longer JS
-                // arrays, so Model.js would read a complete model list as unknown
+                // the validated original by index (a Repeater's modelData would be a copy whose
+                // nested arrays are no longer JS arrays, so Model.js would read them as unknown)
                 server: (root.info && root.info.servers && root.info.servers[block.index]) || null
                 instances: root.instances
                 host: root.hostWidget

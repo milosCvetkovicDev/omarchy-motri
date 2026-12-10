@@ -23,6 +23,8 @@ Usage: fake-llama.py <scenario> <port-file>
                whose per-model endpoints answer 501 (/metrics) and 401 (/slots, /props), and
                unloaded, failed, sleeping, loading and downloading models plus hostile ids
     router-many   20 models, two loaded: m03 (inside the first 16) and m17 (past the cap)
+    router-crowd  18 loaded models (more than the 16 listed), a loaded one with a markup id, an
+                  unloaded one with a bad id, an entry that is not an object and a duplicate id
     router-auth   router whose /models answers 401
     router-refuse router that answers 400 with markup to /models/load and /models/unload
     router-models-500, router-models-junk, router-models-shape, router-models-huge
@@ -141,6 +143,10 @@ def model(mid, value, **extra):
 
 if SCENARIO == "router-many":
     ROUTER_MODELS = [model("m%02d" % i, "loaded" if i in (3, 17) else "unloaded") for i in range(20)]
+elif SCENARIO == "router-crowd":
+    ROUTER_MODELS = ([model("h%02d" % i, "loaded") for i in range(18)]
+                     + [model(MARKUP, "loaded"), model("bad id", "unloaded"), "not-an-object",
+                        model("h00", "unloaded")])
 elif SCENARIO == "router-odd":
     ROUTER_MODELS = [
         model("inkling-mini", "loaded"),
