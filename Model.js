@@ -169,13 +169,14 @@ function parseProgram(x) {
 }
 
 // The helper's arguments after its path. A unit goes to start, stop, restart and logs of a mapped
-// port; the program only to start and restart of a port without one. null: nothing to start.
+// port; the program only to start, restart and check of a port without one (check always takes
+// the program). null: nothing to start.
 function ctlArgs(action, port, model, unitsMap, program) {
   var argv = [action, String(port)]
   if (action === "load" || action === "unload") return argv.concat([model])
   var u = unitFor(port, unitsMap)
-  if (u.kind === "service") return argv.concat([u.name])
-  if (action !== "start" && action !== "restart") return argv
+  if (u.kind === "service" && action !== "check") return argv.concat([u.name])
+  if (action !== "start" && action !== "restart" && action !== "check") return argv
   var p = parseProgram(program)
   return p.error === "" && p.program !== "" ? argv.concat([p.program]) : null
 }
@@ -308,11 +309,44 @@ function validateServer(o) {
   return r
 }
 
+// The widget's own units running on a port this poll does not watch (llama-info.sh "unwatched"):
+// a list, or null when the helper could not list them or an entry does not fit (fails closed). An
+// answer without the field lists none.
+var MAX_UNWATCHED = 8
+var OWN_UNIT = /^(motri|milos)-llama-server-([0-9]{1,5})$/
+function vUnwatched(x) {
+  if (x === undefined) return []
+  if (!Array.isArray(x)) return null
+  var out = []
+  for (var i = 0; i < x.length && out.length < MAX_UNWATCHED; i++) {
+    var u = x[i]
+    var mm = isObject(u) && typeof u.unit === "string" ? OWN_UNIT.exec(u.unit) : null
+    var state = isObject(u) ? oneOf(u.state, ["active", "activating", "deactivating", "reloading", "refreshing"], "") : ""
+    if (!mm || u.port !== Number(mm[2]) || !(u.port >= 1 && u.port <= 65535) || state === "") return null
+    out.push({ port: u.port, unit: u.unit, state: state })
+  }
+  return out
+}
+
+// Why a start, load or restart waits for such a unit ("" when none is listed). The panel cuts a
+// flash at 160 characters, so the text stays within them with the stop command whole; the README
+// says why such a unit blocks. Stopping is the only advice: adding the port does not always help
+// (the port may read another unit's name, and the unit stays listed under it).
+function unwatchedWhy(info) {
+  var u = info.unwatched
+  if (u === null) return "The widget's units on other ports could not be listed, so what holds the GPU is not known."
+    + " Nothing was changed; try again in a moment."
+  if (!Array.isArray(u) || u.length === 0) return ""
+  return u[0].unit + " is " + u[0].state
+    + (serverOf(info, u[0].port) ? " on port " + u[0].port + " under another name." : " on unwatched port " + u[0].port + ".")
+    + " Stop it: systemctl --user stop " + u[0].unit + ".service. Nothing was changed."
+}
+
 function validate(o) {
   if (!isObject(o)) return { error: "unreadable helper output" }
   if (typeof o.error === "string") return { error: txt(o.error, 120) || "helper error" }
   if (o.v !== 3 || !Array.isArray(o.servers)) return { error: "unreadable helper output" }
-  var r = { mode: oneOf(o.mode, MODES, "bar"), servers: [], gpu: null }
+  var r = { mode: oneOf(o.mode, MODES, "bar"), servers: [], gpu: null, unwatched: vUnwatched(o.unwatched) }
   var ports = []
   for (var i = 0; i < o.servers.length && r.servers.length < MAX_SERVERS; i++) {
     var s = validateServer(o.servers[i])
@@ -578,6 +612,8 @@ function plan(info, target, hints) {
   if (unknown.length > 0)
     return none("Port " + unknown[0].port + " " + unknown[0].why
       + ", so what holds the GPU is not known. Nothing was changed; try again in a moment.")
+  var unseen = unwatchedWhy(info)
+  if (unseen) return none(unseen)
 
   // A port whose role is only guessed (N-01): a plain start while nothing holds the GPU is safe
   // whichever role it has; while anything holds, refuse rather than guess.
@@ -641,6 +677,8 @@ function restartBlocked(info, port, hints, now, infoAt, maxAgeMs) {
   if (unknown.length > 0)
     return "Port " + unknown[0].port + " " + unknown[0].why
       + ", so what holds the GPU is not known. Nothing was changed; try again in a moment."
+  var unseen = unwatchedWhy(info)
+  if (unseen) return unseen
   var hs = holders(info, hints).filter(function(x) { return x.port !== srv.port })
   if (hs.length === 0) return ""
   var h0 = hs[0]
@@ -655,6 +693,7 @@ function restartBlocked(info, port, hints, now, infoAt, maxAgeMs) {
 // model missing from the answer, an incomplete model list or an unreadable unit is "not yet".
 function stepDone(info, step) {
   if (!info || info.error || !isObject(step)) return false
+  if (step.action === "check") return true   // its command exited 0; the next step is planned again on this poll
   var srv = serverOf(info, step.port)
   if (!srv) return false
   if (step.action === "unload") {
@@ -694,6 +733,7 @@ function stepLabel(step) {
   if (step.action === "stop") return "stop the server on " + step.port
   if (step.action === "load") return "load " + step.model + " on " + step.port
   if (step.action === "start") return "start the server on " + step.port
+  if (step.action === "check") return "check the server program for port " + step.port
   return ""
 }
 
@@ -725,8 +765,16 @@ function startSwap(info, target, hints, now, infoAt, maxAgeMs) {
     out.flash = p.label
     return out
   }
-  out.swap = { steps: p.steps, index: 0, phase: "run", since: now, failed: "", ran: 0, label: p.label }
-  out.run = p.steps[0]
+  // A switch that ends in a transient start first runs the start's program checks alone
+  // (llama-ctl.sh check), so a program that would fail stops the switch before anything is released
+  var steps = p.steps
+  var last = steps[steps.length - 1]
+  var dest = serverOf(info, last.port)
+  if (p.switching && last.action === "start" && dest && dest.unitKind !== "service")
+    steps = [{ action: "check", port: last.port, model: "" }].concat(steps)
+  out.swap = { steps: steps, index: 0, phase: "run", since: now, failed: "", ran: 0, label: p.label,
+               target: { action: target.action, port: target.port, model: target.model, name: target.name } }
+  out.run = steps[0]
   return out
 }
 
@@ -743,8 +791,14 @@ function stepExit(swap, exitCode, exitStatus, now) {
   return { swap: withSwap(swap, { phase: "wait", since: now, ran: swap.index + 1 }), flash: "" }
 }
 
-// After each poll. Before the LAST step the plan is made again on this poll: if another model
-// took the GPU meanwhile, or a port's state is unknown, the switch fails and nothing runs.
+// A blocked reason without its "Nothing was changed" sentence, for a switch that reports what ran
+function withoutNothingChanged(why) {
+  return String(why).replace(/ Nothing was changed\.$/, "").replace(/ Nothing was changed; try/, " Try")
+}
+
+// After each poll. After the program check, and before the LAST step, the plan is made again on
+// this poll: if another model took the GPU meanwhile, or a port's state is unknown, the switch
+// fails and nothing more runs.
 // -> {swap, run: step to run | null, flash}
 function swapTick(swap, info, hints, now, timeoutMs) {
   var out = { swap: swap, run: null, flash: "" }
@@ -754,22 +808,42 @@ function swapTick(swap, info, hints, now, timeoutMs) {
   if (next === "fail") {
     out.swap = withSwap(swap, { failed: swap.phase === "run"
       ? "the command to " + stepLabel(step) + " did not report back"
+      : step.action === "check" ? "timed out waiting for a status after the program check"
       : "timed out waiting to " + stepLabel(step) })
     return out
   }
   if (next !== "advance") return out
   var i = swap.index + 1
   var s = swap.steps[i]
+  var again
+  // The check ran on its own: before anything is released, the plan is made again on this poll
+  // and must still give the same steps
+  if (step.action === "check") {
+    again = plan(info, swap.target, hints)
+    if (!again.blocked && again.steps.length === 0) {
+      out.swap = null
+      out.flash = again.label
+      return out
+    }
+    if (again.blocked || JSON.stringify(again.steps) !== JSON.stringify(swap.steps.slice(i))) {
+      // failureText says "Nothing else was changed", so the reason does not say it too
+      out.swap = withSwap(swap, { failed: again.blocked
+        ? "stopped before anything was released: " + withoutNothingChanged(again.blocked)
+        : "the status changed after the check, so nothing was released" })
+      return out
+    }
+  }
   if (i === swap.steps.length - 1) {
-    var again = plan(info, { action: s.action, port: s.port, model: s.model }, hints)
+    again = plan(info, { action: s.action, port: s.port, model: s.model }, hints)
     if (!again.blocked && again.steps.length === 0) {
       out.swap = null
       out.flash = again.label
       return out
     }
     if (again.blocked || again.steps.length !== 1) {
+      // the release steps already ran, so the reason's "Nothing was changed" no longer holds
       out.swap = withSwap(swap, { failed: again.blocked
-        ? "stopped before the last step: " + again.blocked
+        ? "stopped before the last step: " + withoutNothingChanged(again.blocked)
         : "another model took the GPU before the last step" })
       return out
     }
@@ -783,8 +857,30 @@ function swapTick(swap, info, hints, now, timeoutMs) {
 function failureText(swap) {
   if (!isObject(swap) || !swap.failed) return ""
   var ran = typeof swap.ran === "number" && swap.ran > 0 && Array.isArray(swap.steps) ? swap.steps.slice(0, swap.ran) : []
+  ran = ran.filter(function(s) { return s.action !== "check" })   // a check changes nothing
   return "Switch failed: " + String(swap.failed).replace(/\.$/, "") + "."
     + (ran.length ? " Already done: " + ran.map(stepLabel).join(", ") + "." : " Nothing else was changed.")
+}
+
+// A chip's click runs only if the row still shows what was pressed: a poll can reorder the rows
+// (same count, so the delegates stay) between the press and the release
+function sameTarget(pressedKey, key) {
+  return typeof pressedKey === "string" && pressedKey === key
+}
+
+// The panel's note for a server on a transient port that the widget did not start
+function outsideNote(s) {
+  var owner = isObject(s) && s.ownerSeen && typeof s.owner === "string" ? s.owner : ""
+  if (/^milos-llama-server-[0-9]{1,5}$/.test(owner))
+    return "Started by Motri 2.x: stop it with systemctl --user stop " + owner + ".service, then start it here."
+  var own = /^motri-llama-server-([0-9]{1,5})$/.exec(owner)
+  if (own)
+    return "Started by the widget's unit for port " + own[1] + ": stop it with systemctl --user stop " + owner
+      + ".service."
+  if (UNIT_NAME.test(owner))
+    return "Started by " + owner + ".service: map it in the units setting (" + s.port + "=" + owner
+      + ") to control it here."
+  return "Started outside the widget: stop it where it was started."
 }
 
 // The label of a start or load chip, from the same plan the click runs. It always starts with

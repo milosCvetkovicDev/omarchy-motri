@@ -44,7 +44,7 @@ body:
     id: output
     attributes:
       label: Output
-      description: For example what `bash ~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri/bin/llama-info.sh 8080,9931 full 9931=llama` prints (use your own ports and units). Shown as plain text.
+      description: For example what `bash ~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri/bin/llama-info.sh 9931 full 9931=llama` prints (the defaults; use your own ports and units). Shown as plain text.
       render: text
     validations:
       required: false

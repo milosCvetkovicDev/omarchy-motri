@@ -43,12 +43,13 @@ program.
   UI, `notify-send`, and a terminal for the logs. The helpers run with `PATH=/usr/bin`, so the
   terminal itself must be under `/usr/bin` too: `xdg-terminal-exec` is used when it finds a
   terminal there, else the first of `ghostty`, `alacritty`, `kitty` and `foot`; with none of them
-  a notification says so.
+  a notification says so. An `xdg-terminal-exec` too old to know `--print-id` is never asked
+  first: it comes after those four, and when it finds no terminal either, no notification is sent.
 
 ## Install
 
 ```sh
-omarchy plugin add https://github.com/milosCvetkovicDev/omarchy-llama.git --enable
+omarchy plugin add https://github.com/milosCvetkovicDev/omarchy-motri.git --enable
 ```
 
 Omarchy clones the repository into `~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri`.
@@ -242,6 +243,11 @@ whether it is a router, a router whose model list did not answer, does not add u
 left out is not the router's count), has a model in an unknown status, or left out a model that
 holds the GPU, a router still starting, a service port not seen this session that is
 starting, or a stopped server whose unit state could not be read or is still stopping. Such a port is shown as unknown, never as busy or as a second model.
+The same holds for a server the widget started (`motri-llama-server-<port>`, or a 2.x
+`milos-llama-server-<port>`) on a port that is not in `ports`, or on a port in `ports` under the
+name the widget does not read for that port (a switch cannot stop that one): it may hold the GPU
+where the widget cannot see it, so the message names it and how to stop it. Starts, loads and the restarts
+above are also refused while those units cannot be listed.
 A click is also refused, and a fresh poll started, when the last status is older than two poll
 intervals.
 
@@ -302,10 +308,12 @@ a program below `/tmp` is refused, and so is one in a folder another user can wr
 gets the resolved path as an argument, never through a shell. Since only you or root can change
 anything on that path, the time between the check and the start gives no one else a way in.
 
-Known limit: the widget checks only the value's form, and the file checks run in the helper at the
-start itself. In a switch that start is the last step, so a program that fails them (missing, not
-executable, in a folder others can write) fails the switch after the other model was already
-stopped or unloaded; the panel says which steps ran.
+The widget checks only the value's form. In a switch, where the start is the last step, it first
+runs the file checks alone (`llama-ctl.sh check <port> <program>`, which touches no unit), so a
+program that fails them (missing, not executable, in a folder others can write) fails the switch
+before the other model is stopped or unloaded. After the check, the switch is planned again on the
+next poll, and it fails with nothing released unless that plan gives the same steps (a port whose
+state that poll cannot read fails it too; click again). The start checks the file again.
 
 systemd owns the process tree, so stop reaches every child, there are no PID files, and the log is
 in the user journal:
@@ -320,11 +328,16 @@ error later (a missing model, out of GPU memory) shows as `failed` until the nex
 you ask for is never reported as a failure once systemd ran it. Stop and start first read the
 unit's state: when it cannot be read (no answer from the user manager within 3 s, or no state
 at all) the action fails with "Could not read the state of <unit>." instead of doing nothing and
-reporting success; only an `inactive` (or `failed`, which is reset) unit makes stop a no-op.
+reporting success; only an `inactive` (or `failed`, which is reset) unit makes stop a no-op. A
+start on a unit that systemd is about to restart after a failure (`activating`, sub-state
+`auto-restart`) fails with a notification that points at its log; a unit that is already starting
+counts as started.
 
 The program must take its port from `LLAMA_ARG_PORT` (or not set `--port` at all) and should
 bind 127.0.0.1. A server started any other way is shown, and the panel says which unit its
 listening process runs in (from `/proc/<pid>/cgroup`), but the widget only stops units it knows.
+For a `llama*` unit the panel's note gives the `units` entry that maps it; for a 2.x
+`milos-llama-server-<port>` unit, which `units` does not accept, it gives the stop command.
 
 ## Request history (`bin/llama-report.sh`)
 
@@ -339,6 +352,12 @@ bash ~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri/bin/llama-repor
 bash ~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri/bin/llama-report.sh 24h json
 bash ~/.config/omarchy/plugins/io.github.miloscvetkovicdev.motri/bin/llama-report.sh 7d text motri-llama-server-9932,llama
 ```
+
+Without units it reads `llama`, the unit of the default `units` setting. A journal read that
+fails prints an error (`journal read failed` or `journal read timed out`), not an empty report.
+One case is not told apart: a `--grep` read that prints nothing and exits 1 for another reason
+(such as a journalctl without pattern support), while the same read without `--grep` works,
+looks like a search that matched nothing.
 
 One row per local day, unit and model: finished requests, generation tokens/s (median and the
 slowest 5 %, over requests that generated at least 10 tokens), prompt tokens/s (prompts of at

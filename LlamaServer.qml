@@ -218,6 +218,7 @@ Column {
           LlamaChip {
             visible: modelBlock.loaded && modelBlock.m.key !== root.selectedKey
             text: "use"
+            key: modelBlock.m.key
             fg: root.fg
             accent: root.accent
             fontFamily: root.fontFamily
@@ -228,6 +229,7 @@ Column {
           LlamaChip {
             visible: !root.locked && ["unloaded", "failed", "sleeping"].indexOf(modelBlock.m.state) >= 0
             text: root.loadLabel(modelBlock.m)
+            key: modelBlock.m.key
             fg: root.fg
             accent: root.chipAccent(root.planFor("load", modelBlock.m.model), text)
             fontFamily: root.fontFamily
@@ -238,6 +240,7 @@ Column {
           LlamaChip {
             visible: !root.locked && Model.canUnload(modelBlock.m)
             text: "unload"
+            key: modelBlock.m.key
             fg: root.fg
             accent: root.urgent
             fontFamily: root.fontFamily
@@ -346,7 +349,7 @@ Column {
       && !(root.server.ownerSeen && root.server.owner === root.server.unit)
     width: root.width
     textFormat: Text.PlainText
-    text: "Started outside the widget: stop it where it was started, or map its unit in the units setting."
+    text: Model.outsideNote(root.server)
     color: root.muted
     font.family: root.fontFamily
     font.pixelSize: root.fontSize

@@ -23,7 +23,7 @@ journal output that holds personal data in an issue.
 
 Report it privately instead, through GitHub's private vulnerability reporting: on the repository's
 security page choose **Report a vulnerability**, or open
-<https://github.com/milosCvetkovicDev/omarchy-llama/security/advisories/new>. If that form is not
+<https://github.com/milosCvetkovicDev/omarchy-motri/security/advisories/new>. If that form is not
 available, open an issue that says only that you have a security report, with no details, and wait
 for a private channel. Please include in the report:
 

@@ -365,7 +365,8 @@ TestCase {
     compare(p.steps, [{ action: "unload", port: 9931, model: "inkling-mini" }, { action: "start", port: 8080, model: "" }])
   }
 
-  function test_plan_router_start_needs_no_gpu() {
+  // Renamed (PR 5 review CR-4): a router start while the GPU is held is a switch, not a free start
+  function test_plan_router_start_is_a_switch_while_the_gpu_is_held() {
     // Pin changed 2026-12-10 (review finding 3, owner's pick "Switch"): llama.cpp b12977 loads the
     // models a preset marks load-on-startup when the router starts, so a router start while qwen4
     // holds the GPU is a switch like any other start
@@ -385,6 +386,163 @@ TestCase {
     // one seen as a single server this session needs the switch
     compare(Model.plan(info, { action: "start", port: 9931 }, { "9931": "single" }).steps,
             [{ action: "stop", port: 8080, model: "" }, { action: "start", port: 9931, model: "" }])
+  }
+
+  // ---- PR 6 review CR-2: a widget unit on a port outside `ports` may hold the GPU unseen ----
+  function offAt(port) { return single(port, { server: "off", unitState: "inactive", slots: null, props: null }) }
+
+  function test_validate_unwatched() {
+    compare(Model.validate(raw([offAt(18080)])).unwatched, [], "an answer without the field lists none")
+    var r = raw([offAt(18080)])
+    r.unwatched = null
+    compare(Model.validate(r).unwatched, null, "null stays unknown")
+    r.unwatched = "junk"
+    compare(Model.validate(r).unwatched, null, "anything but a list is unknown")
+    r.unwatched = [{ port: 18082, unit: "motri-llama-server-18082", state: "active" },
+                   { port: 18085, unit: "milos-llama-server-18085", state: "activating" }]
+    compare(Model.validate(r).unwatched, r.unwatched)
+    // PR 8 review R2-4: an entry that does not fit makes the whole list unknown (fails closed)
+    var bad = [{ port: 18083, unit: "motri-llama-server-18084", state: "active" },
+               { port: 18083, unit: "llama<b>", state: "active" },
+               { port: 18084, unit: "milos-llama-server-18084", state: "inactive" }, "junk"]
+    for (var b = 0; b < bad.length; b++) {
+      r.unwatched = [{ port: 18082, unit: "motri-llama-server-18082", state: "active" }, bad[b]]
+      compare(Model.validate(r).unwatched, null, JSON.stringify(bad[b]))
+    }
+    var many = []
+    for (var i = 0; i < 12; i++) many.push({ port: 18100 + i, unit: "motri-llama-server-" + (18100 + i), state: "active" })
+    r.unwatched = many
+    compare(Model.validate(r).unwatched.length, 8)
+  }
+
+  function test_plan_blocks_on_unwatched_units() {
+    var r = raw([offAt(18080), router(18081, [m("inkling-mini", "unloaded")])])
+    r.unwatched = [{ port: 18085, unit: "milos-llama-server-18085", state: "active" }]
+    var info = Model.validate(r)
+    var p = Model.plan(info, { action: "load", port: 18081, model: "inkling-mini" }, {})
+    compare(p.steps, [])
+    // PR 8 review rounds 6 and 7: stopping is the only advice (an added port may still read
+    // another unit's name, so "add the port" did not always help), and the unit comes first
+    compare(p.blocked, "milos-llama-server-18085 is active on unwatched port 18085."
+      + " Stop it: systemctl --user stop milos-llama-server-18085.service. Nothing was changed.")
+    var own = raw([offAt(18080)])
+    own.unwatched = [{ port: 18086, unit: "motri-llama-server-18086", state: "refreshing" }]
+    compare(Model.plan(Model.validate(own), { action: "start", port: 18080 }, {}).blocked,
+      "motri-llama-server-18086 is refreshing on unwatched port 18086."
+      + " Stop it: systemctl --user stop motri-llama-server-18086.service. Nothing was changed.")
+    // rounds 4 and 5: a unit on a watched port under the name the poll does not read for it
+    var r4 = raw([offAt(18080), offAt(18081)])
+    r4.unwatched = [{ port: 18081, unit: "motri-llama-server-18081", state: "active" }]
+    compare(Model.plan(Model.validate(r4), { action: "start", port: 18080 }, {}).blocked,
+      "motri-llama-server-18081 is active on port 18081 under another name."
+      + " Stop it: systemctl --user stop motri-llama-server-18081.service. Nothing was changed.")
+    // round 7: the panel cuts a flash at 160 characters (BarWidget.setFlash); with the longest
+    // state and a five-digit port, both texts keep the whole stop command within them
+    var longest = [18081, 18087]
+    for (var k = 0; k < longest.length; k++) {
+      r4.unwatched = [{ port: longest[k], unit: "milos-llama-server-" + longest[k], state: "deactivating" }]
+      var cut = Model.plain(Model.plan(Model.validate(r4), { action: "start", port: 18080 }, {}).blocked, 160)
+      verify(cut.indexOf("Stop it: systemctl --user stop milos-llama-server-" + longest[k] + ".service.") > 0, cut)
+    }
+    compare(Model.restartBlocked(info, 18081, { "18081": "router" }), p.blocked)
+    compare(Model.restartBlocked(info, 18080, {}), p.blocked, "a transient restart too")
+    r.unwatched = null
+    var unknown = Model.validate(r)
+    verify(Model.plan(unknown, { action: "start", port: 18080 }, {}).blocked.indexOf("could not be listed") >= 0)
+    verify(Model.restartBlocked(unknown, 18080, {}).indexOf("could not be listed") >= 0)
+    r.unwatched = []
+    compare(Model.plan(Model.validate(r), { action: "load", port: 18081, model: "inkling-mini" }, {}).blocked, "")
+  }
+
+  // ---- PR 6 review CR-3: a switch to a transient start checks the program before it releases ----
+  function test_start_swap_checks_the_program_first() {
+    var info = Model.validate(raw([offAt(18080), router(18081, [m("inkling-mini", "loaded")])]))
+    var r = Model.startSwap(info, { action: "start", port: 18080 }, {}, 10000, 9000, 4000)
+    compare(r.run, { action: "check", port: 18080, model: "" })
+    compare(r.swap.steps, [{ action: "check", port: 18080, model: "" },
+                           { action: "unload", port: 18081, model: "inkling-mini" },
+                           { action: "start", port: 18080, model: "" }])
+    compare(Model.stepLabel(r.run), "check the server program for port 18080")
+    verify(Model.stepDone(info, r.run), "the check is done once its command exited 0")
+    var bad = Model.stepExit(r.swap, 1, 0, 11000)
+    verify(bad.swap.failed.indexOf("check the server program for port 18080") >= 0, bad.swap.failed)
+    verify(Model.failureText(bad.swap).indexOf("Nothing else was changed") >= 0, Model.failureText(bad.swap))
+    // the unload fails after the check: the check is not listed as something that changed
+    var second = Model.withSwap(r.swap, { index: 1, phase: "run", ran: 1 })
+    verify(Model.failureText(Model.stepExit(second, 1, 0, 12000).swap).indexOf("Nothing else was changed") >= 0)
+    // PR 8 review CR-1: after the check the plan is made again on the poll that follows, and
+    // nothing is released unless it still gives the same steps
+    var checked = Model.stepExit(r.swap, 0, 0, 11000).swap
+    var t = Model.swapTick(checked, info, {}, 12000, 30000)
+    compare(t.run, { action: "unload", port: 18081, model: "inkling-mini" })
+    // a failed poll after the check waits like a release step (round 2): no advance, no failure yet
+    t = Model.swapTick(checked, { error: "helper failed" }, {}, 12000, 30000)
+    compare(t.run, null)
+    compare(t.swap.failed, "")
+    verify(!Model.stepDone({ error: "helper failed" }, r.run), "a check is not done on a failed poll")
+    t = Model.swapTick(checked, { error: "helper failed" }, {}, 42000, 30000)
+    compare(t.swap.failed, "timed out waiting for a status after the program check")
+    var seenRaw = raw([offAt(18080), router(18081, [m("inkling-mini", "loaded")])])
+    seenRaw.unwatched = [{ port: 18085, unit: "motri-llama-server-18085", state: "active" }]
+    t = Model.swapTick(checked, Model.validate(seenRaw), {}, 12000, 30000)
+    compare(t.run, null)
+    verify(t.swap.failed.indexOf("stopped before anything was released: motri-llama-server-18085 is active on unwatched port 18085") === 0,
+           t.swap.failed)
+    // round 2: the reason's "Nothing was changed" is not said twice
+    var said = Model.failureText(t.swap)
+    verify(said.indexOf("Nothing was changed") < 0 && said.indexOf("Nothing else was changed.") >= 0, said)
+    var moved = Model.validate(raw([offAt(18080), router(18081, [m("inkling-mini", "loaded"), m("qwen-small", "loaded")])]))
+    t = Model.swapTick(checked, moved, {}, 12000, 30000)
+    compare(t.run, null)
+    compare(t.swap.failed, "the status changed after the check, so nothing was released")
+    // PR 8 review CR-2: a re-plan refused before the last step does not say "Nothing was changed"
+    var unloaded = raw([offAt(18080), router(18081, [m("inkling-mini", "unloaded")])])
+    unloaded.unwatched = seenRaw.unwatched
+    var mid = Model.withSwap(r.swap, { index: 1, phase: "wait", ran: 2, since: 12000 })
+    t = Model.swapTick(mid, Model.validate(unloaded), {}, 13000, 30000)
+    compare(t.run, null)
+    var text = Model.failureText(t.swap)
+    verify(text.indexOf("Nothing was changed") < 0, text)
+    verify(text.indexOf("Already done: unload inkling-mini on 18081.") >= 0, text)
+    // no check: a plain start (it checks itself), a load, a mapped unit's start
+    var free = Model.validate(raw([offAt(18080), router(18081, [m("inkling-mini", "unloaded")])]))
+    compare(Model.startSwap(free, { action: "start", port: 18080 }, {}, 10000, 9000, 4000).swap.steps,
+            [{ action: "start", port: 18080, model: "" }])
+    var held = Model.validate(raw([single(18080), router(18081, [m("inkling-mini", "unloaded")])]))
+    compare(Model.startSwap(held, { action: "load", port: 18081, model: "inkling-mini" }, {}, 10000, 9000, 4000).run.action,
+            "stop")
+    var mapped = Model.validate(raw([single(18080), offService(18081)]))
+    compare(Model.startSwap(mapped, { action: "start", port: 18081 }, { "18081": "router" }, 10000, 9000, 4000).run.action,
+            "stop")
+    compare(Model.ctlArgs("check", 18080, "", {}, "/opt/llama/llama-server"), ["check", "18080", "/opt/llama/llama-server"])
+    compare(Model.ctlArgs("check", 18080, "", {}, ""), null)
+  }
+
+  // ---- PR 5 review R2-5: a click goes to the row that was pressed, or nowhere ----
+  function test_same_target() {
+    verify(Model.sameTarget("18081/inkling-mini", "18081/inkling-mini"))
+    verify(!Model.sameTarget("18081/inkling-mini", "18081/qwen4"), "the row now shows another model")
+    verify(Model.sameTarget("", ""), "a chip without a key")
+    verify(!Model.sameTarget(undefined, ""))
+  }
+
+  // ---- PR 7 review CR2-1: the note for a server the widget did not start ----
+  function test_outside_note() {
+    var s = single(18080, { owner: "milos-llama-server-18080", ownerSeen: true })
+    compare(Model.outsideNote(s), "Started by Motri 2.x: stop it with systemctl --user stop milos-llama-server-18080.service,"
+      + " then start it here.")
+    s.owner = "llama-qwen"
+    compare(Model.outsideNote(s), "Started by llama-qwen.service: map it in the units setting (18080=llama-qwen) to"
+      + " control it here.")
+    // PR 8 review CR-3: the widget's own unit for another port
+    s.owner = "motri-llama-server-18081"
+    compare(Model.outsideNote(s), "Started by the widget's unit for port 18081: stop it with systemctl --user stop"
+      + " motri-llama-server-18081.service.")
+    s.owner = "app-foo"
+    compare(Model.outsideNote(s), "Started outside the widget: stop it where it was started.")
+    s.owner = "llama-qwen"
+    s.ownerSeen = false
+    compare(Model.outsideNote(s), "Started outside the widget: stop it where it was started.")
   }
 
   // ---- N-01: a guessed role (service port not seen this session) decides nothing ----

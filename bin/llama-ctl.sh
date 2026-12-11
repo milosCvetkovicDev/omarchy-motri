@@ -4,6 +4,11 @@
 # Usage: llama-ctl.sh start|restart <port> [<unit>|<program>]
 #        llama-ctl.sh stop|logs <port> [<unit>]
 #        llama-ctl.sh load|unload <port> <model>
+#        llama-ctl.sh check <port> <program>
+#
+# check runs only the program checks of a start (check_program) and touches nothing else: the
+# widget runs it before a switch releases another model, so a program that would fail the last
+# step fails the switch before anything was stopped or unloaded.
 #
 # start|stop|restart|logs act on a systemd user unit:
 # - with <unit> (from the widget's `units` setting, for a server that has a real unit file, e.g.
@@ -27,18 +32,25 @@
 # the same identifier rule as llama-info.sh, and extra arguments are refused (exit 2). The
 # transient name motri-llama-server-<port> is built here from the validated port (2.x used
 # milos-llama-server-<port>; a server still running under that name is stopped by hand, see README).
-# stop and start read the unit's ActiveState first; a state that cannot be read (no output, a
-# timeout, the user manager unreachable) is a failure, never a no-op success. Only "inactive"
-# (and "failed", which is reset) makes stop a successful no-op.
+# stop and start read the unit's ActiveState (and SubState) first; a state that cannot be read (no
+# output, a timeout, the user manager unreachable) is a failure, never a no-op success. Only
+# "inactive" (and "failed", which is reset) makes stop a successful no-op. A start on a unit that is
+# already starting is a success, but not on one in systemd's auto-restart (ActiveState activating,
+# SubState auto-restart or auto-restart-queued): that unit failed and waits to run again.
 # Exit status: 0 done, 1 failed (with a desktop notification), 2 bad arguments.
 # Messages shown to the user are fixed strings plus validated values (notification bodies are
 # markup-capable); each is also printed to stderr as "llama-ctl: <message>". LLAMA_CTL_QUIET=1
-# skips the notification (the test suite sets it).
+# skips the notification (the test suite sets it); notify-send gets 5 s.
+#
+# Run as a script, the tool paths are fixed. The tests source this file and replace SYSTEMCTL and
+# SYSTEMD_RUN with stubs before they call main (the same seam as llama-term.sh).
 set -uo pipefail
 export LC_ALL=C
 export PATH=/usr/bin
 
 readonly HERE=${BASH_SOURCE[0]%/*}
+SYSTEMCTL=/usr/bin/systemctl
+SYSTEMD_RUN=/usr/bin/systemd-run
 readonly UNIT_RE='^llama[A-Za-z0-9_-]{0,59}$'
 readonly IDENT_RE='^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$'
 readonly PROG_RE='^(~/|/)[A-Za-z0-9._/+-]+$'
@@ -48,7 +60,7 @@ SERVER=""    # the checked, resolved program that systemd-run runs (check_progra
 
 usage() {
   echo "usage: llama-ctl.sh start|restart <port> [<unit>|<program>] | stop|logs <port> [<unit>] |" \
-    "load|unload <port> <model>" >&2
+    "load|unload <port> <model> | check <port> <program>" >&2
   exit 2
 }
 
@@ -62,41 +74,10 @@ prog_ok() {
   return 0
 }
 
-[ "$#" -ge 2 ] && [ "$#" -le 3 ] || usage
-action=$1
-port=$2
-arg=${3:-}
-case $port in '' | *[!0-9]*) usage ;; esac
-[ "${#port}" -le 5 ] || usage
-port=$((10#$port))
-{ [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; } || usage
-
-case $action in
-  start | stop | restart | logs)
-    if [ "$#" -eq 3 ] && [[ $arg =~ $UNIT_RE ]]; then
-      UNIT="$arg.service"
-      TRANSIENT=0
-    elif [ "$#" -eq 3 ]; then
-      { [ "$action" = start ] || [ "$action" = restart ]; } && prog_ok "$arg" || usage
-      PROG=$arg
-      UNIT="motri-llama-server-$port.service"
-      TRANSIENT=1
-    else
-      UNIT="motri-llama-server-$port.service"
-      TRANSIENT=1
-    fi
-    ;;
-  load | unload)
-    [ "$#" -eq 3 ] || usage
-    [[ $arg =~ $IDENT_RE ]] || usage
-    ;;
-  *) usage ;;
-esac
-
 notify() {
   printf 'llama-ctl: %s\n' "$1" >&2
   [ "${LLAMA_CTL_QUIET:-}" = 1 ] && return 0
-  /usr/bin/notify-send -a "llama.cpp" "llama.cpp" "$1"
+  /usr/bin/timeout -k 1 5 /usr/bin/notify-send -a "llama.cpp" "llama.cpp" "$1"
 }
 
 # safe_owner <path>: status 0 when the path is owned by this user or root and its mode lets
@@ -165,31 +146,63 @@ check_program() {
   return 0
 }
 
-# read_state: STATE = the unit's ActiveState; status 1 (after telling the user) when it cannot be
-# read: systemctl failed or timed out, or printed nothing or something outside systemd's set
+# read_state: STATE = the unit's ActiveState, SUB = its SubState; status 1 (after telling the
+# user) when they cannot be read: systemctl failed or timed out, or printed no ActiveState from
+# systemd's set or no SubState of the allowed form. systemctl prints the properties in its own
+# order, so each line is read by its key.
 read_state() {
-  STATE=$(/usr/bin/timeout -k 1 3 /usr/bin/systemctl --user show --property=ActiveState --value -- "$UNIT" 2>/dev/null |
-    /usr/bin/head -c 64)
-  local rc=$?
-  case $STATE in
-    active | reloading | inactive | failed | activating | deactivating | maintenance | refreshing)
-      [ "$rc" -eq 0 ] && return 0 ;;
-  esac
+  local out rc line
+  out=$(/usr/bin/timeout -k 1 3 "$SYSTEMCTL" --user show --property=ActiveState,SubState -- "$UNIT" 2>/dev/null |
+    /usr/bin/head -c 160)
+  rc=$?
+  STATE=""
+  SUB=""
+  while IFS= read -r line; do
+    case $line in
+      ActiveState=*) STATE=${line#ActiveState=} ;;
+      SubState=*) SUB=${line#SubState=} ;;
+    esac
+  done <<<"$out"
+  if [ "$rc" -eq 0 ] && [[ $SUB =~ ^[a-z-]{1,32}$ ]]; then
+    case $STATE in
+      active | reloading | inactive | failed | activating | deactivating | maintenance | refreshing) return 0 ;;
+    esac
+  fi
   notify "Could not read the state of $UNIT."
   return 1
+}
+
+# start_state: after read_state, for a start. Status 0 with GO=1: start the unit; status 0 with
+# GO=0: it already runs or starts (nothing to do); status 1 (after telling the user): it cannot
+# start now
+start_state() {
+  GO=0
+  case $STATE in
+    activating)
+      case $SUB in
+        auto-restart | auto-restart-queued)
+          notify "$UNIT failed and is waiting to restart. Log: journalctl --user -u $UNIT"
+          return 1
+          ;;
+      esac
+      return 0
+      ;;
+    active | reloading | refreshing) return 0 ;;
+    deactivating | maintenance)
+      notify "$UNIT is still $STATE; try again in a moment."
+      return 1
+      ;;
+  esac
+  GO=1
+  return 0
 }
 
 start() {
   if [ "$TRANSIENT" = 0 ]; then
     read_state || return 1
-    case $STATE in
-      active | activating | reloading | refreshing) return 0 ;;
-      deactivating | maintenance)
-        notify "$UNIT is still $STATE; try again in a moment."
-        return 1
-        ;;
-    esac
-    if ! /usr/bin/timeout -k 2 30 /usr/bin/systemctl --user start -- "$UNIT"; then
+    start_state || return 1
+    [ "$GO" = 1 ] || return 0
+    if ! /usr/bin/timeout -k 2 30 "$SYSTEMCTL" --user start -- "$UNIT"; then
       notify "Could not start $UNIT. Log: journalctl --user -u $UNIT"
       return 1
     fi
@@ -197,16 +210,11 @@ start() {
   fi
   [ -n "$SERVER" ] || check_program || return 1
   read_state || return 1
-  case $STATE in
-    active | activating | reloading | refreshing) return 0 ;;
-    deactivating | maintenance)
-      notify "$UNIT is still $STATE; try again in a moment."
-      return 1
-      ;;
-  esac
+  start_state || return 1
+  [ "$GO" = 1 ] || return 0
   # inactive or failed. A failed earlier run keeps the unit name loaded; clear it before reuse
-  /usr/bin/timeout -k 1 3 /usr/bin/systemctl --user reset-failed -- "$UNIT" 2>/dev/null
-  if ! /usr/bin/timeout -k 2 10 /usr/bin/systemd-run --user --quiet \
+  /usr/bin/timeout -k 1 3 "$SYSTEMCTL" --user reset-failed -- "$UNIT" 2>/dev/null
+  if ! /usr/bin/timeout -k 2 10 "$SYSTEMD_RUN" --user --quiet \
     --unit="$UNIT" --description="llama-server on port $port (Motri widget)" \
     --setenv=LLAMA_ARG_PORT="$port" \
     --property=Type=exec --property=KillMode=control-group --property=TimeoutStopSec=20 \
@@ -221,16 +229,16 @@ stop() {
   case $STATE in
     inactive) return 0 ;;
     failed)
-      [ "$TRANSIENT" = 1 ] && /usr/bin/timeout -k 1 3 /usr/bin/systemctl --user reset-failed -- "$UNIT" 2>/dev/null
+      [ "$TRANSIENT" = 1 ] && /usr/bin/timeout -k 1 3 "$SYSTEMCTL" --user reset-failed -- "$UNIT" 2>/dev/null
       return 0
       ;;
   esac
-  if ! /usr/bin/timeout -k 2 30 /usr/bin/systemctl --user stop -- "$UNIT"; then
+  if ! /usr/bin/timeout -k 2 30 "$SYSTEMCTL" --user stop -- "$UNIT"; then
     notify "Could not stop $UNIT. Try: systemctl --user stop $UNIT"
     return 1
   fi
   # A stop the user asked for is never a failure, whatever exit code the server returns on SIGTERM
-  [ "$TRANSIENT" = 1 ] && /usr/bin/timeout -k 1 3 /usr/bin/systemctl --user reset-failed -- "$UNIT" 2>/dev/null
+  [ "$TRANSIENT" = 1 ] && /usr/bin/timeout -k 1 3 "$SYSTEMCTL" --user reset-failed -- "$UNIT" 2>/dev/null
   return 0
 }
 
@@ -255,18 +263,61 @@ model() {
   return 1
 }
 
-case $action in
-  start) start ;;
-  stop) stop ;;
-  restart)
-    # a restart that could not start again stops nothing
-    if [ "$TRANSIENT" = 1 ]; then check_program || exit 1; fi
-    stop && start
-    ;;
-  load) model load ;;
-  unload) model unload ;;
-  logs)
-    exec /usr/bin/bash "$HERE/llama-term.sh" \
-      /usr/bin/journalctl --user -u "$UNIT" -f -n 200 -o cat
-    ;;
-esac
+main() {
+  [ "$#" -ge 2 ] && [ "$#" -le 3 ] || usage
+  action=$1
+  port=$2
+  arg=${3:-}
+  case $port in '' | *[!0-9]*) usage ;; esac
+  [ "${#port}" -le 5 ] || usage
+  port=$((10#$port))
+  { [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; } || usage
+
+  case $action in
+    start | stop | restart | logs)
+      if [ "$#" -eq 3 ] && [[ $arg =~ $UNIT_RE ]]; then
+        UNIT="$arg.service"
+        TRANSIENT=0
+      elif [ "$#" -eq 3 ]; then
+        { [ "$action" = start ] || [ "$action" = restart ]; } && prog_ok "$arg" || usage
+        PROG=$arg
+        UNIT="motri-llama-server-$port.service"
+        TRANSIENT=1
+      else
+        UNIT="motri-llama-server-$port.service"
+        TRANSIENT=1
+      fi
+      ;;
+    check)
+      # a program only (a mapped unit has none to check)
+      [ "$#" -eq 3 ] && ! [[ $arg =~ $UNIT_RE ]] && prog_ok "$arg" || usage
+      PROG=$arg
+      ;;
+    load | unload)
+      [ "$#" -eq 3 ] || usage
+      [[ $arg =~ $IDENT_RE ]] || usage
+      ;;
+    *) usage ;;
+  esac
+
+  case $action in
+    start) start ;;
+    stop) stop ;;
+    restart)
+      # a restart that could not start again stops nothing
+      if [ "$TRANSIENT" = 1 ]; then check_program || return 1; fi
+      stop && start
+      ;;
+    check) check_program ;;
+    load) model load ;;
+    unload) model unload ;;
+    logs)
+      exec /usr/bin/bash "$HERE/llama-term.sh" \
+        /usr/bin/journalctl --user -u "$UNIT" -f -n 200 -o cat
+      ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

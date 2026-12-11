@@ -49,9 +49,16 @@ cleanup() {
   stop_fake b
   /usr/bin/rm -f -- "$tmp/pwned" "$tmp/audit/bad.qml" "$tmp/audit/good.qml" "$tmp/ctl.err"
   /usr/bin/rmdir -- "$tmp/audit" 2>/dev/null
-  /usr/bin/rm -f -- "$tmp/term/launcher-none" "$tmp/term/launcher-ok" "$tmp/term/term" "$tmp/term/notifier" \
-    "$tmp/term/log"
+  /usr/bin/rm -f -- "$tmp/term/launcher-none" "$tmp/term/launcher-ok" "$tmp/term/launcher-old" "$tmp/term/term" \
+    "$tmp/term/notifier" "$tmp/term/notifier-slow" "$tmp/term/log"
   /usr/bin/rmdir -- "$tmp/term" 2>/dev/null
+  /usr/bin/rm -f -- "$tmp/jr/nomatch" "$tmp/jr/fail" "$tmp/jr/other" "$tmp/jr/lines" "$tmp/jr/slow" \
+    "$tmp/jr/fixture" "$tmp/jr/log" "$tmp/jr/partial" "$tmp/jr/slow2"
+  /usr/bin/rmdir -- "$tmp/jr" 2>/dev/null
+  /usr/bin/rm -f -- "$tmp/cs/systemctl" "$tmp/cs/systemd-run" "$tmp/cs/state" "$tmp/cs/log"
+  /usr/bin/rmdir -- "$tmp/cs" 2>/dev/null
+  /usr/bin/rm -f -- "$tmp/is/systemctl" "$tmp/is/out" "$tmp/is/rc" "$tmp/is/log"
+  /usr/bin/rmdir -- "$tmp/is" 2>/dev/null
   /usr/bin/rmdir -- "$tmp"
   /usr/bin/rm -f -- "$sbhome/prog/ok" "$sbhome/prog/noexec" "$sbhome/prog/groupw" "$sbhome/prog/a b" \
     "$sbhome/prog/link" "$sbhome/prog/spaced"
@@ -372,6 +379,73 @@ check "two servers: mapped unit reported as a service unit" \
   ".servers[1].unit == \"llama-v2-test-nounit\" and .servers[1].unitKind == \"service\" and .servers[1].unitState == \"inactive\"
    and .servers[0].unitKind == \"transient\"" "$out"
 
+# --- unit states from a stub systemctl (PR 5 R2-14, PR 6 CR-2): the helper is sourced and its
+# SYSTEMCTL replaced; the stub prints the file "out" and exits with the number in "rc". The port
+# asked is a closed spare one, so the HTTP side only sees "off". ---
+/usr/bin/mkdir -m 700 -- "$tmp/is"
+printf '#!/usr/bin/bash\necho "$*" >>"${0%%/*}/log"\n/usr/bin/cat -- "${0%%/*}/out"\nexit "$(/usr/bin/cat -- "${0%%/*}/rc")"\n' \
+  >"$tmp/is/systemctl"
+/usr/bin/chmod 700 -- "$tmp/is/systemctl"
+info_stub() {
+  guard "$@"
+  : >"$tmp/is/log"
+  printf '%s' "$1" >"$tmp/is/rc"
+  /usr/bin/env -i PATH=/usr/bin LC_ALL=C /usr/bin/bash -c '. "$1"; SYSTEMCTL=$2; shift 2; main "$@"' \
+    _ "$info" "$tmp/is/systemctl" "${@:2}" </dev/null
+}
+w=$((sp1 + 1000))
+printf 'Id=motri-llama-server-%s.service\nActiveState=active\n\n' "$sp1" "$w" >"$tmp/is/out"
+printf 'Id=milos-llama-server-%s.service\nActiveState=activating\n\n' "$sp2" >>"$tmp/is/out"
+printf 'Id=motri-llama-server-%s.service\nActiveState=inactive\n\n' $((sp1 + 1001)) >>"$tmp/is/out"
+printf 'Id=motri-llama-server-%s.service\nActiveState=refreshing\n\n' $((sp1 + 1002)) >>"$tmp/is/out"
+printf 'Id=llama-other.service\nActiveState=active\n\n' >>"$tmp/is/out"
+out=$(info_stub 0 "$sp1" bar)
+check "stub systemctl: the watched unit's state is read" ".servers[0].unitState == \"active\"" "$out"
+check "stub systemctl: running widget units on other ports are listed, by port" \
+  ".unwatched == ([{port: $w, unit: \"motri-llama-server-$w\", state: \"active\"},
+    {port: $((sp1 + 1002)), unit: \"motri-llama-server-$((sp1 + 1002))\", state: \"refreshing\"},
+    {port: $sp2, unit: \"milos-llama-server-$sp2\", state: \"activating\"}] | sort_by(.port))" "$out"
+expect "stub systemctl: one call, with the widget unit patterns" \
+  "$(grep -cF -- "--user show --property=Id,ActiveState -- motri-llama-server-$sp1.service motri-llama-server-*.service milos-llama-server-*.service" "$tmp/is/log")/$(grep -c . "$tmp/is/log")" "1/1"
+# PR 8 review R1-1: the port's own unit (its state is in the poll) is not listed. Rounds 4 and 5:
+# a widget unit under the other name on a watched port is (a 2.x unit, a leftover transient unit
+# beside a mapped one): it may hold the GPU with the port closed, and a switch, which stops the
+# port's own unit, cannot stop it. The spare ports have five digits, so a name with a leading
+# zero (R2-2) cannot be built from them.
+printf 'Id=motri-llama-server-%s.service\nActiveState=active\n\n' "$sp1" >"$tmp/is/out"
+printf 'Id=llama-v2-test-nounit.service\nActiveState=active\n\n' >>"$tmp/is/out"
+out=$(info_stub 0 "$sp1,$sp2" bar "$sp2=llama-v2-test-nounit")
+check "stub systemctl: the watched ports' own units are not unwatched" ".unwatched == []" "$out"
+printf 'Id=milos-llama-server-%s.service\nActiveState=active\n\n' "$sp1" >"$tmp/is/out"
+printf 'Id=motri-llama-server-%s.service\nActiveState=reloading\n\n' "$sp2" >>"$tmp/is/out"
+printf 'Id=motri-llama-server-%s.service\nActiveState=deactivating\n\n' "$sp1" >>"$tmp/is/out"
+out=$(info_stub 0 "$sp1,$sp2" bar "$sp2=llama-v2-test-nounit")
+check "stub systemctl: other-name widget units on watched ports are listed" \
+  "(.unwatched | map(.unit)) == [\"milos-llama-server-$sp1\", \"motri-llama-server-$sp2\"]" "$out"
+# PR 8 review R2-1: an answer longer than the cap is cut, so it is not trusted
+printf 'Id=motri-llama-server-%s.service\nActiveState=active\n\n' "$sp1" >"$tmp/is/out"
+for i in $(seq 1 200); do
+  printf 'Id=llama-filler-%03d.service\nActiveState=inactive\n\n' "$i" >>"$tmp/is/out"
+done
+out=$(info_stub 0 "$sp1" bar)
+check "stub systemctl: an answer over 8 KiB makes the states unknown" \
+  ".servers[0].unitState == \"unknown\" and .unwatched == null" "$out"
+# PR 5 review R2-14: states printed before systemctl failed are not trusted
+out=$(info_stub 1 "$sp1" bar)
+check "stub systemctl fails after printing: state unknown, unwatched unknown (null)" \
+  ".servers[0].unitState == \"unknown\" and .unwatched == null" "$out"
+: >"$tmp/is/out"
+out=$(info_stub 0 "$sp1" bar)
+# PR 8 review round 2: the named units always print, so an empty answer is not "none" (fails closed)
+check "stub systemctl prints nothing: state unknown, unwatched unknown (null)" \
+  ".servers[0].unitState == \"unknown\" and .unwatched == null" "$out"
+: >"$tmp/is/out"
+for i in $(seq 1 12); do
+  printf 'Id=motri-llama-server-%s.service\nActiveState=active\n\n' $((sp1 + 2000 + i)) >>"$tmp/is/out"
+done
+out=$(info_stub 0 "$sp1" bar)
+check "stub systemctl: the unwatched list is capped at 8" "(.unwatched | length) == 8" "$out"
+
 serve router-many b
 out=$(run_info "$port_b" bar)
 # Pins changed 2026-12-10 (review finding 4, owner's pick "Holders first"): a model that holds the
@@ -481,9 +555,11 @@ sandbox() {
   /usr/bin/env -i HOME="$sbhome" PATH=/usr/bin LC_ALL=C LLAMA_CTL_QUIET=1 "$@"
 }
 
+# ctl_env: extra env(1) arguments for the next sandbox_ctl calls (the HOME cases); empty otherwise
+ctl_env=()
 sandbox_ctl() {
   guard "$@"
-  sandbox /usr/bin/bash "$ctl" "$@"
+  sandbox /usr/bin/env "${ctl_env[@]}" /usr/bin/bash "$ctl" "$@"
 }
 
 # Control first: the probe reaches the user manager outside the sandbox, so its failure inside
@@ -652,6 +728,104 @@ for args in "stop $p" "restart $p /usr/bin/true" "start $p /usr/bin/true" "stop 
   expect "ctl $args: tried nothing after that" "$(grep -cE -- 'Could not (start|stop)' "$tmp/ctl.err")" 0
 done
 
+# --- llama-ctl.sh with stub systemctl and systemd-run (PR 5 R1-2, PR 6 CR-3 and R2-9) ---
+# The helper is sourced inside the sandbox and its SYSTEMCTL and SYSTEMD_RUN are replaced by stubs
+# that only log their arguments; nothing reaches systemd (the sandbox has no bus either). The
+# stub's answer to `show` is the file "state" next to it. Only the ctl arguments go through the
+# live-port guard: the stub paths carry the random temp name.
+/usr/bin/mkdir -m 700 -- "$tmp/cs"
+for stub in systemctl systemd-run; do
+  case $stub in
+    systemctl) body='echo "systemctl $*" >>"${0%/*}/log"; case " $* " in *" show "*) /usr/bin/cat -- "${0%/*}/state" ;; esac' ;;
+    systemd-run) body='for a in "$@"; do echo "run> $a" >>"${0%/*}/log"; done' ;;
+  esac
+  printf '#!/usr/bin/bash\n%s\n' "$body" >"$tmp/cs/$stub"
+  /usr/bin/chmod 700 -- "$tmp/cs/$stub"
+done
+ctl_stubbed() {
+  guard "$@"
+  : >"$tmp/cs/log"
+  sandbox /usr/bin/bash -c '. "$1"; SYSTEMCTL=$2; SYSTEMD_RUN=$3; shift 3; main "$@"' \
+    _ "$ctl" "$tmp/cs/systemctl" "$tmp/cs/systemd-run" "$@" 2>"$tmp/ctl.err"
+}
+stub_state() {
+  printf 'ActiveState=%s\nSubState=%s\n' "$1" "$2" >"$tmp/cs/state"
+}
+srcsite='SYSTEMCTL=$2; SYSTEMD_RUN=$'"3"
+expect "sandbox: the ctl stub seam (SYSTEMCTL and SYSTEMD_RUN) is set at one place in this file" \
+  "$(grep -cF -- "$srcsite" "$here/run-tests.sh")" 1
+
+# PR 5 review R1-2: a unit in systemd's auto-restart (ActiveState activating) failed and waits to
+# run again; a start reports that instead of success. A start already under way is still a success.
+mu=llama-v2-test-nounit
+for sub in auto-restart auto-restart-queued; do
+  stub_state activating "$sub"
+  ctl_stubbed start "$p" "$mu"
+  expect "ctl stub start, mapped unit in $sub: exit 1" "$?" 1
+  expect "ctl stub start, mapped unit in $sub: says why" \
+    "$(grep -cxF -- "llama-ctl: $mu.service failed and is waiting to restart. Log: journalctl --user -u $mu.service" "$tmp/ctl.err")" 1
+  expect "ctl stub start, mapped unit in $sub: starts nothing" "$(grep -cE -- ' (start|restart) ' "$tmp/cs/log")" 0
+done
+stub_state activating auto-restart
+ctl_stubbed start "$p" /usr/bin/true
+expect "ctl stub start, widget unit in auto-restart: exit 1, no systemd-run" \
+  "$?/$(grep -c '^run> ' "$tmp/cs/log")" "1/0"
+stub_state activating start
+ctl_stubbed start "$p" "$mu"
+expect "ctl stub start, mapped unit already starting: exit 0, no second start" \
+  "$?/$(grep -cE -- ' start ' "$tmp/cs/log")" "0/0"
+stub_state inactive dead
+ctl_stubbed start "$p" "$mu"
+expect "ctl stub start, mapped unit inactive: exit 0" "$?" 0
+expect "ctl stub start, mapped unit inactive: one systemctl start of that unit" \
+  "$(grep -cxF -- "systemctl --user start -- $mu.service" "$tmp/cs/log")" 1
+
+# PR 6 review R2-9: the argv systemd-run gets for a port without a unit (the program through a link
+# below the sandbox HOME, so it is the resolved path that runs)
+stub_state inactive dead
+ctl_stubbed start "$p" "~/prog/link"
+expect "ctl stub start, widget unit: exit 0" "$?" 0
+want=$(printf 'run> %s\n' --user --quiet "--unit=motri-llama-server-$p.service" \
+  "--description=llama-server on port $p (Motri widget)" "--setenv=LLAMA_ARG_PORT=$p" --property=Type=exec \
+  --property=KillMode=control-group --property=TimeoutStopSec=20 -- "$(/usr/bin/realpath -e -- /usr/bin/true)")
+expect "ctl stub start, widget unit: systemd-run gets exactly this argv" "$(grep '^run> ' "$tmp/cs/log")" "$want"
+expect "ctl stub start, widget unit: the failed state is reset first" \
+  "$(grep -cxF -- "systemctl --user reset-failed -- motri-llama-server-$p.service" "$tmp/cs/log")" 1
+
+# PR 6 review CR-3: `check` runs the program checks alone, before a switch releases anything. It
+# never reaches systemd: the stub logs no call, and in the plain sandbox no state read is tried.
+for args in "check $p" "check $p $mu" "check $p relative/x" "check $p /usr/bin/true extra" "check $p ~/a/../b"; do
+  read -r -a argv <<<"$args"
+  sandbox_ctl "${argv[@]}" 2>/dev/null
+  expect "ctl check: '${args:0:30}' refused" "$?" 2
+done
+for prog in /usr/bin/true "~/prog/link"; do
+  sandbox_ctl check "$p" "$prog" 2>"$tmp/ctl.err"
+  expect "ctl check $prog: exit 0, nothing else tried" "$?/$(grep -c . "$tmp/ctl.err")" "0/0"
+  ctl_stubbed check "$p" "$prog"
+  expect "ctl check $prog: no systemctl or systemd-run call" "$?/$(grep -c . "$tmp/cs/log")" "0/0"
+done
+sandbox_ctl check "$p" "~/prog/noexec" 2>"$tmp/ctl.err"
+expect "ctl check: a program that fails a check -> exit 1" "$?" 1
+expect "ctl check: says why" \
+  "$(grep -cxF -- "llama-ctl: Server program is not an executable file: $sbhome/prog/noexec" "$tmp/ctl.err")" 1
+
+# PR 6 review R2-9: HOME cases for a ~/ program (through check, which stops after the file checks)
+for home in unset relative/home; do
+  if [ "$home" = unset ]; then ctl_env=(-u HOME); else ctl_env=("HOME=$home"); fi
+  sandbox_ctl check "$p" "~/prog/link" 2>"$tmp/ctl.err"
+  expect "ctl check, HOME $home: exit 1" "$?" 1
+  expect "ctl check, HOME $home: says why" \
+    "$(grep -cxF -- 'llama-ctl: HOME is not an absolute path, so ~/ cannot be used.' "$tmp/ctl.err")" 1
+done
+ctl_env=("HOME=$sbhome/")
+sandbox_ctl check "$p" "~/prog/link" 2>/dev/null
+expect "ctl check, HOME with a trailing slash: exit 0" "$?" 0
+ctl_env=("HOME=/")
+sandbox_ctl check "$p" "~/usr/bin/true" 2>/dev/null
+expect "ctl check, HOME is /: ~/usr/bin/true is /usr/bin/true" "$?" 0
+ctl_env=()
+
 # load and unload against the fake router only
 serve router b
 sandbox_ctl load "$port_b" inkling-mini
@@ -675,12 +849,15 @@ expect "ctl unload: nothing listening -> exit 1" "$?" 1
 # PATH=/usr/bin). Then the direct terminals are tried, and with none the notice is sent. Stubs
 # under $tmp stand in for the launcher, a terminal and notify-send; each logs how it was called.
 /usr/bin/mkdir -- "$tmp/term"
-for stub in launcher-none launcher-ok term notifier; do
+for stub in launcher-none launcher-ok launcher-old term notifier notifier-slow; do
   case $stub in
     launcher-none) body='[ "${1:-}" = --print-id ] && exit 1; echo "launched $*" >>"${0%/*}/log"; exit 1' ;;
     launcher-ok) body='[ "${1:-}" = --print-id ] && { echo t.desktop; exit 0; }; echo "launched $*" >>"${0%/*}/log"' ;;
+    # a launcher from before the probe option: it would take any first word for the command
+    launcher-old) body='echo "launched $*" >>"${0%/*}/log"' ;;
     term) body='echo "term $*" >>"${0%/*}/log"' ;;
     notifier) body='echo "notice $*" >>"${0%/*}/log"' ;;
+    notifier-slow) body='/usr/bin/sleep 30; echo "late notice" >>"${0%/*}/log"' ;;
   esac
   printf '#!/usr/bin/bash\n%s\n' "$body" >"$tmp/term/$stub"
   /usr/bin/chmod 700 -- "$tmp/term/$stub"
@@ -691,14 +868,37 @@ term_run() {
   /usr/bin/cat -- "$tmp/term/log"
 }
 expect "term: a launcher that finds no terminal falls through to the first direct terminal" \
-  "$(term_run "$tmp/term/launcher-none" "$tmp/term/notifier" "$tmp/term/absent" "$tmp/term/term" -- journalctl -f)" \
-  "term -e journalctl -f"
+  "$(term_run "$tmp/term/launcher-none" "$tmp/term/notifier" "$tmp/term/absent" "$tmp/term/term" -- /usr/bin/journalctl -f)" \
+  "term -e /usr/bin/journalctl -f"
 expect "term: no launcher terminal and no direct terminal sends the notice" \
-  "$(term_run "$tmp/term/launcher-none" "$tmp/term/notifier" "$tmp/term/absent" -- journalctl -f)" \
+  "$(term_run "$tmp/term/launcher-none" "$tmp/term/notifier" "$tmp/term/absent" -- /usr/bin/journalctl -f)" \
   "notice -a llama.cpp llama.cpp No terminal emulator found"
 expect "term: a launcher that finds a terminal runs the command through it" \
-  "$(term_run "$tmp/term/launcher-ok" "$tmp/term/notifier" "$tmp/term/term" -- journalctl -f)" \
-  "launched journalctl -f"
+  "$(term_run "$tmp/term/launcher-ok" "$tmp/term/notifier" "$tmp/term/term" -- /usr/bin/journalctl -f)" \
+  "launched /usr/bin/journalctl -f"
+# PR 5 review CR-3 / R1-5 / R2-9: a launcher whose file does not name --print-id is never probed
+# with it (it would run "--print-id" as a command); the direct terminals come first, and it is the
+# last resort before the notice
+expect "term: an older launcher is not probed; a direct terminal runs the command" \
+  "$(term_run "$tmp/term/launcher-old" "$tmp/term/notifier" "$tmp/term/term" -- /usr/bin/journalctl -f)" \
+  "term -e /usr/bin/journalctl -f"
+expect "term: an older launcher is the last resort before the notice" \
+  "$(term_run "$tmp/term/launcher-old" "$tmp/term/notifier" "$tmp/term/absent" -- /usr/bin/journalctl -f)" \
+  "launched /usr/bin/journalctl -f"
+# PR 5 review R2-10: the command must be there and start with an absolute path, so no launcher or
+# terminal can read it as an option; anything else runs nothing and sends no notice
+for argv in "" "journalctl -f" "-e /usr/bin/journalctl" "--print-id"; do
+  read -r -a words <<<"$argv"
+  expect "term: command '$argv' refused, nothing run" \
+    "$(term_run "$tmp/term/launcher-ok" "$tmp/term/notifier" "$tmp/term/term" -- "${words[@]}")" ""
+done
+expect "term: no -- at all, nothing run" "$(term_run "$tmp/term/launcher-ok" "$tmp/term/notifier" "$tmp/term/term")" ""
+# PR 5 review R2-11: notify-send gets a deadline, in this helper and in llama-ctl.sh
+t0=$SECONDS
+out=$(term_run "$tmp/term/launcher-none" "$tmp/term/notifier-slow" "$tmp/term/absent" -- /usr/bin/journalctl -f)
+expect "term: a notifier that hangs is stopped within its deadline" "$(( SECONDS - t0 <= 9 ))/$out" "1/"
+expect "ctl: notify-send runs under a deadline, and only so" \
+  "$(grep -cF -- '/usr/bin/timeout -k 1 5 /usr/bin/notify-send' "$ctl")/$(grep -cF -- '/usr/bin/notify-send' "$ctl")" "1/1"
 
 # --- Model.js under the QML engine ---
 if QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input "$here/tst_model.qml" >"$tmp/qmltest.log" 2>&1; then
@@ -857,7 +1057,9 @@ fi
 # ---- llama-report.sh: per-request history from the journal (fixture on stdin, no journal read) ----
 report="$root/bin/llama-report.sh"
 fixture="$here/fixtures/journal-report.jsonl"
-out=$(TZ=UTC /usr/bin/bash "$report" 7d json - <"$fixture" 2>/dev/null)
+# The units after "-" (PR 7 review R1-3: stdin mode used to fix its own test-only units)
+RU=motri-llama-server-18080,milos-llama-server-18081,llama
+out=$(TZ=UTC /usr/bin/bash "$report" 7d json - "$RU" <"$fixture" 2>/dev/null)
 Q='.rows[] | select(.unit == "motri-llama-server-18080")'
 I='.rows[] | select(.model == "inkling-mini")'
 check "report: schema, period and four rows (day, unit, model)" \
@@ -899,7 +1101,7 @@ check "report: a unit failure logged by the user manager (init.scope) counts for
   '.v == 1 and .unitFailures == 1' "$out"
 check "report: the manager's other lines about the unit add no rows, warnings, errors or open requests" \
   '.rows == [] and .warnings == [] and .errors == [] and .unfinished == 0' "$out"
-txt=$(TZ=UTC /usr/bin/bash "$report" 7d text - <"$fixture" 2>/dev/null)
+txt=$(TZ=UTC /usr/bin/bash "$report" 7d text - "$RU" <"$fixture" 2>/dev/null)
 if printf '%s\n' "$txt" | grep -qE '^2026-12-05 +Qwen4-35B-A3B-Q4_K_M +3 ' \
   && printf '%s\n' "$txt" | grep -qF 'unfinished requests: 1' && ! printf '%s' "$txt" | grep -q '[<>&]'; then
   pass "report: text table has the row, the unfinished count and no markup"
@@ -938,13 +1140,81 @@ out=$(printf '%s\n' \
   '{"MESSAGE":"0.00.869.454 I srv    load_model: loading model '"'"'/home/x/models/old-model.gguf'"'"'","_PID":"700","__REALTIME_TIMESTAMP":"1796472000000000","_SYSTEMD_USER_UNIT":"milos-llama-server-18081.service"}' \
   '{"MESSAGE":"1.00.000.001 I slot print_timing: id  0 | task 1 |        eval time =    2000.00 ms /    40 tokens (   50.00 ms per token,    20.00 tokens per second)","_PID":"700","__REALTIME_TIMESTAMP":"1796472060000001","_SYSTEMD_USER_UNIT":"milos-llama-server-18081.service"}' \
   '{"MESSAGE":"1.00.000.004 I slot      release: id  0 | task 1 | stop processing: n_tokens = 240, truncated = 0","_PID":"700","__REALTIME_TIMESTAMP":"1796472060000003","_SYSTEMD_USER_UNIT":"milos-llama-server-18081.service"}' |
-  TZ=UTC /usr/bin/bash "$report" 7d json - 2>/dev/null)
-check "report: stdin units name the 3.0.0 and the 2.x prefix" \
+  TZ=UTC /usr/bin/bash "$report" 7d json - "$RU" 2>/dev/null)
+check "report: stdin mode reads the units that follow \"-\" (3.0.0 and 2.x prefix)" \
   '.v == 1 and .units == ["motri-llama-server-18080","milos-llama-server-18081","llama"]' "$out"
 check "report: a 2.x unit's request history is read" \
   '[.rows[] | select(.unit == "milos-llama-server-18081")] | length == 1 and .[0].model == "old-model" and .[0].requests == 1 and .[0].gen_tps_p50 == 20' "$out"
-out=$(/usr/bin/bash "$report" 1d json - extra </dev/null 2>/dev/null)
-check "report: a fourth argument refused" '.error == "invalid arguments"' "$out"
+# PR 7 review CR-3: the default units are the plugin's default `units` mapping (llama), in both modes
+out=$(/usr/bin/bash "$report" 1d json - </dev/null 2>/dev/null)
+check "report: stdin mode without units uses the default units" '.v == 1 and .units == ["llama"]' "$out"
+out=$(/usr/bin/bash "$report" 1d json - "llama;id" </dev/null 2>/dev/null)
+check "report: bad units after \"-\" refused" '.error == "invalid units"' "$out"
+# PR 8 review R2-10: an empty units argument is refused, not taken for the default
+out=$(/usr/bin/bash "$report" 1d json - "" </dev/null 2>/dev/null)
+check "report: empty units after \"-\" refused" '.error == "invalid units"' "$out"
+out=$(/usr/bin/bash "$report" 1d json "" </dev/null 2>/dev/null)
+check "report: empty units refused" '.error == "invalid units"' "$out"
+for args in "1d json llama extra" "1d json - llama extra" "1d json llama -"; do
+  read -r -a argv <<<"$args"
+  out=$(/usr/bin/bash "$report" "${argv[@]}" </dev/null 2>/dev/null)
+  check "report: arguments '$args' refused" '.error == "invalid arguments"' "$out"
+done
+
+# PR 5 review CR-2 / R2-13: a journal read that fails is an error, never an empty report.
+# journalctl --grep exits 1 both when nothing matches and when it fails; the helper tells them
+# apart by the same read without --grep and without output (-n 0). The stubs stand in for
+# journalctl (the report is sourced and JOURNALCTL replaced; nothing reads the real journal).
+/usr/bin/mkdir -m 700 -- "$tmp/jr"
+for stub in nomatch fail other lines slow partial slow2; do
+  case $stub in
+    nomatch) body='echo "$*" >>"${0%/*}/log"; case " $* " in *" --grep "*) exit 1 ;; esac; exit 0' ;;
+    # PR 8 review R1-2: lines, then status 1 (a read that failed part-way); the plain read works
+    partial) body='case " $* " in *" --grep "*) /usr/bin/cat -- "${0%/*}/fixture"; exit 1 ;; esac; exit 0' ;;
+    # PR 8 review R1-7: status 1, then the plain read times out
+    slow2) body='case " $* " in *" --grep "*) exit 1 ;; esac; exit 124' ;;
+    fail) body='echo "$*" >>"${0%/*}/log"; exit 1' ;;
+    other) body='echo "$*" >>"${0%/*}/log"; exit 3' ;;
+    lines) body='echo "$*" >>"${0%/*}/log"; /usr/bin/cat -- "${0%/*}/fixture"' ;;
+    slow) body='exit 124' ;;
+  esac
+  printf '#!/usr/bin/bash\n%s\n' "$body" >"$tmp/jr/$stub"
+  /usr/bin/chmod 700 -- "$tmp/jr/$stub"
+done
+/usr/bin/cp -- "$fixture" "$tmp/jr/fixture"
+report_stub() {
+  : >"$tmp/jr/log"
+  /usr/bin/env -i PATH=/usr/bin LC_ALL=C TZ=UTC /usr/bin/bash -c '. "$1"; JOURNALCTL=$2; shift 2; main "$@"' \
+    _ "$report" "$tmp/jr/$1" "${@:2}" </dev/null 2>/dev/null
+}
+out=$(report_stub nomatch 1d json motri-llama-server-18080)
+check "report: --grep found nothing and the plain read works -> an empty report" \
+  '.v == 1 and .rows == [] and .unitFailures == 0 and .capped == false' "$out"
+expect "report: that plain read has -n 0 and no --grep" \
+  "$(grep -c -- ' -n 0 ' "$tmp/jr/log")/$(grep -c -- '--grep' "$tmp/jr/log")" "1/1"
+out=$(report_stub fail 1d json motri-llama-server-18080)
+check "report: a journal read that fails (status 1, plain read fails too) is an error" \
+  '. == {"error": "journal read failed"}' "$out"
+out=$(report_stub other 1d json motri-llama-server-18080)
+check "report: a journal read with another failure status is an error" '. == {"error": "journal read failed"}' "$out"
+out=$(report_stub slow 1d json motri-llama-server-18080)
+check "report: a journal read that timed out says so" '. == {"error": "journal read timed out"}' "$out"
+out=$(report_stub lines 7d json "$RU")
+check "report: a journal read that works gives the rows" '.v == 1 and (.rows | length) == 4' "$out"
+expect "report: the journal is read with the units and --grep" \
+  "$(grep -cF -- '-u motri-llama-server-18080.service -u milos-llama-server-18081.service -u llama.service --grep' "$tmp/jr/log")" 1
+expect "report: a working read needs no second read" "$(grep -c . "$tmp/jr/log")" 1
+out=$(report_stub partial 7d json "$RU")
+check "report: lines and then status 1 is a failed read, not a short report" '. == {"error": "journal read failed"}' "$out"
+out=$(report_stub slow2 1d json motri-llama-server-18080)
+check "report: status 1 and a plain read that times out says timed out" '. == {"error": "journal read timed out"}' "$out"
+# PR 7 review CR-3, PR 8 review R1-8: without units the journal is read for llama.service
+out=$(report_stub nomatch 1d json)
+expect "report: the journal mode's default unit is llama" \
+  "$(grep -c -- '-u llama.service --grep' "$tmp/jr/log")/$(grep -c -- ' -u ' "$tmp/jr/log")" "1/2"
+/usr/bin/rm -f -- "$tmp/jr/nomatch" "$tmp/jr/fail" "$tmp/jr/other" "$tmp/jr/lines" "$tmp/jr/slow" "$tmp/jr/fixture" \
+  "$tmp/jr/log" "$tmp/jr/partial" "$tmp/jr/slow2"
+/usr/bin/rmdir -- "$tmp/jr"
 
 echo
 if [ "$fails" -eq 0 ]; then

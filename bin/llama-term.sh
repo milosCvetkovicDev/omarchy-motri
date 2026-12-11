@@ -5,7 +5,9 @@ set -u
 
 # open_terminal <launcher> <notifier> <terminal>... -- <argv>...
 # The paths are parameters so that the tests can hand in stubs; run as a script, the fixed
-# /usr/bin paths below are the only ones used.
+# /usr/bin paths below are the only ones used. Status 2, with nothing run, when the command is
+# missing or its first word is not an absolute path (no launcher or terminal can then read it as
+# an option).
 open_terminal() {
   local launcher=$1 notifier=$2 term
   local terms=()
@@ -15,12 +17,18 @@ open_terminal() {
     shift
   done
   [ "$#" -gt 0 ] && shift
+  [ "$#" -gt 0 ] && [[ $1 == /* ]] || return 2
 
   # xdg-terminal-exec skips a desktop entry whose command is not on PATH (here /usr/bin only)
   # and exits 1 when none is left, before it opens anything. --print-id makes the same choice
-  # without opening a terminal, so a launcher that would find nothing is passed over.
-  if [ -x "$launcher" ] && /usr/bin/timeout -k 1 5 "$launcher" --print-id >/dev/null 2>&1; then
-    exec "$launcher" "$@"
+  # without opening a terminal, so a launcher that would find nothing is passed over. A launcher
+  # from before that option would take it for the command to run, so it is asked only when its own
+  # file names the option; one that does not comes last, after the direct terminals.
+  if [ -x "$launcher" ] && /usr/bin/grep -qF -- --print-id "$launcher" 2>/dev/null; then
+    if /usr/bin/timeout -k 1 5 "$launcher" --print-id >/dev/null 2>&1; then
+      exec "$launcher" "$@"
+    fi
+    launcher=""
   fi
 
   for term in "${terms[@]}"; do
@@ -29,7 +37,11 @@ open_terminal() {
     fi
   done
 
-  "$notifier" -a "llama.cpp" "llama.cpp" "No terminal emulator found"
+  if [ -n "$launcher" ] && [ -x "$launcher" ]; then
+    exec "$launcher" "$@"
+  fi
+
+  /usr/bin/timeout -k 1 5 "$notifier" -a "llama.cpp" "llama.cpp" "No terminal emulator found"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

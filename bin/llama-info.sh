@@ -27,7 +27,16 @@
 #   router's own count (before the cap of 16 and before dropping ids outside the ident rule);
 #   models that hold the GPU or have an unknown status are listed first, and modelsOmitted counts
 #   the entries left out ({count, holding, unknown}); a status outside the known set is "unknown";
-# - a port not asked because the shared HTTP budget ran out is "skipped", a real timeout "timeout".
+# - a port not asked because the shared HTTP budget ran out is "skipped", a real timeout "timeout";
+# - unit states come from one systemctl show; when it fails (even after printing some), every
+#   state is "unknown" and "unwatched" is null. An answer cut at 8 KiB, or with no unit in it, is
+#   not trusted either.
+#
+# unwatched: the widget's own units (motri-llama-server-<port>, and 2.x milos-llama-server-<port>)
+# that run, start, reload, refresh or stop on a port not in <ports> (or on one in it, under the name the
+# poll does not read for that port), as [{port, unit, state}] by port, at most 8 (a unit whose number is not a port, 0 or over 65535, cannot listen and is left out).
+# Such a server may hold the GPU where the widget cannot see it; the widget refuses starts, loads
+# and router or transient restarts while the list is not empty or not known (null).
 #
 # Safety, following the Omarchy plugin marketplace review rules (see README.md, "Security"):
 # - loopback only (http://127.0.0.1:<port>), fixed paths, http only, no redirects, proxies ignored;
@@ -59,6 +68,10 @@ readonly CURL=/usr/bin/curl
 readonly HEAD=/usr/bin/head
 readonly TIMEOUT=/usr/bin/timeout
 readonly UNIT_RE='^llama[A-Za-z0-9_-]{0,59}$'
+readonly OWN_RE='^((motri|milos)-llama-server-([0-9]{1,5}))\.service$'
+readonly MAX_UNWATCHED=8
+# The tests source this file and replace SYSTEMCTL with a stub before they call main
+SYSTEMCTL=/usr/bin/systemctl
 readonly BUDGET_MS=10000
 readonly SKIPPED=250         # fetch status: not sent, the shared budget ran out (no curl status)
 readonly MAX_MODELS=16       # models listed per router
@@ -163,6 +176,7 @@ fail_json() {
   exit 0
 }
 
+main() {
 # ---- arguments ----
 [ "$#" -le 3 ] || fail_json "invalid arguments"
 ports_arg=${1:-}
@@ -288,22 +302,57 @@ for p in "${PORTS[@]}"; do
   fi
   names+=("${UNIT_NAME[$p]}.service")
 done
-declare -A STATE_OF=()
+# The patterns add the loaded widget units of every port; the last line carries the status of the
+# pipeline (pipefail), so states printed before a failure are not trusted. An answer over 8 KiB is
+# cut, and a cut answer is not trusted either (systemctl may have written it all before head
+# stopped reading, so the pipeline alone can still report success).
+declare -A STATE_OF=() WATCHED_PORT=()
+for p in "${PORTS[@]}"; do WATCHED_PORT[$p]=1; done
 id=''
 st=''
+sysrc=1
 while IFS= read -r line; do
   case $line in
     Id=*) id=${line#Id=} ;;
     ActiveState=*) st=${line#ActiveState=} ;;
+    '#rc='*) sysrc=${line#'#rc='} ;;
     '')
       [ -n "$id" ] && STATE_OF[$id]=$st
       id=''
       st=''
       ;;
   esac
-done < <("$TIMEOUT" -k 1 2 /usr/bin/systemctl --user show --property=Id,ActiveState -- "${names[@]}" |
-  "$HEAD" -c 8192
-  echo)
+done < <(out=$("$TIMEOUT" -k 1 2 "$SYSTEMCTL" --user show --property=Id,ActiveState -- "${names[@]}" \
+    'motri-llama-server-*.service' 'milos-llama-server-*.service' | "$HEAD" -c 8193
+  echo "#rc=$?")
+  r=${out##*#rc=}
+  out=${out%#rc=*}
+  [ "${#out}" -le 8192 ] || r=99
+  printf '%s\n\n#rc=%s\n' "$out" "$r")
+# A watched port's own unit is in the poll itself: a widget unit on another port, or under the
+# other name on a watched port, is listed
+unwatched=null
+# The named units always print, so an answer without any unit is not trusted either
+[ "${#STATE_OF[@]}" -gt 0 ] || sysrc=98
+if [ "$sysrc" = 0 ]; then
+  uw=''
+  for id in "${!STATE_OF[@]}"; do
+    [[ $id =~ $OWN_RE ]] || continue
+    case ${STATE_OF[$id]} in active | activating | deactivating | reloading | refreshing) ;; *) continue ;; esac
+    p=$((10#${BASH_REMATCH[3]}))
+    { [ "$p" -ge 1 ] && [ "$p" -le 65535 ]; } || continue
+    # the port's own unit has its state in the poll; another name there may hold the GPU with the
+    # port closed, and a switch, which stops the port's own unit, cannot stop it
+    if [ -n "${WATCHED_PORT[$p]+x}" ] && [ "$id" = "${UNIT_NAME[$p]}.service" ]; then continue; fi
+    uw+="$p ${BASH_REMATCH[1]} ${STATE_OF[$id]}"$'\n'
+  done
+  unwatched=$(printf '%s' "$uw" | "$JQ" -R -s -c --argjson max "$MAX_UNWATCHED" \
+    '[split("\n")[] | select(. != "") | split(" ") | {port: (.[0] | tonumber), unit: .[1], state: .[2]}]
+     | sort_by(.port, .unit) | .[:$max]')
+  [ -n "$unwatched" ] || unwatched=null
+else
+  STATE_OF=()
+fi
 for p in "${PORTS[@]}"; do
   st=${STATE_OF[${UNIT_NAME[$p]}.service]:-}
   case $st in
@@ -484,5 +533,10 @@ if [ "$mode" = full ] && [ -x /usr/bin/nvidia-smi ]; then
 fi
 [ -n "$gpu" ] || gpu=null
 
-printf '%s' "$servers" | "$JQ" -s -c --arg mode "$mode" --argjson gpu "$gpu" \
-  '{v: 3, mode: $mode, servers: ., gpu: $gpu}'
+printf '%s' "$servers" | "$JQ" -s -c --arg mode "$mode" --argjson gpu "$gpu" --argjson unwatched "$unwatched" \
+  '{v: 3, mode: $mode, servers: ., gpu: $gpu, unwatched: $unwatched}'
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

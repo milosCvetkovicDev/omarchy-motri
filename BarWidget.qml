@@ -367,8 +367,8 @@ BarWidget {
   // with its own notification and every systemctl, systemd-run and curl call in it has a deadline.
   // restart is the longest (timeout T plus kill-after K each): 72 s for a service unit (read the
   // state 3+1, stop 30+2, read 3+1, start 30+2) and 60 s for a transient one (read 4, stop 32, reset-failed
-  // 4, read 4, reset-failed 4, systemd-run 10+2), plus notify-send, which has no limit of its own,
-  // on a failure path. exitStatus is compared with 0 (normal exit): Quickshell's Process has no
+  // 4, read 4, reset-failed 4, systemd-run 10+2), plus notify-send (5+1) on a failure path.
+  // exitStatus is compared with 0 (normal exit): Quickshell's Process has no
   // NormalExit enum of its own.
   Process {
     id: ctlProc

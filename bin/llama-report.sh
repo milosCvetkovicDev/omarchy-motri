@@ -2,14 +2,16 @@
 # Motri helper: per-request history of the local llama-servers, read from the systemd user
 # journal (read-only; nothing is sent to a server and nothing is written).
 #
-# Usage: llama-report.sh <period> [text|json] [<units>|-]     (a fourth argument is refused)
+# Usage: llama-report.sh <period> [text|json] [<units>]
+#        llama-report.sh <period> text|json - [<units>]
 #   <period>  today | yesterday (since yesterday 00:00) | <N>h | <N>d   with N from 1 to 999
 #   <units>   comma-separated systemd user units, at most 4: the widget's transient unit
 #             motri-llama-server-<port>, its 2.x name milos-llama-server-<port> (to read the
 #             history of a server started before 3.0.0), or a unit matching ^llama[A-Za-z0-9_-]{0,59}$.
-#             Default: motri-llama-server-8080,llama
-#   -         read `journalctl -o json` lines from stdin instead of the journal (tests; the units
-#             are then motri-llama-server-18080,milos-llama-server-18081,llama)
+#             Default: llama (the unit of the plugin's default `units` setting)
+#   -         read `journalctl -o json` lines from stdin instead of the journal (a saved journal
+#             export, or the tests' fixtures), for the units that follow it (default as above)
+# Any other argument count or shape is refused.
 #
 # What llama-server b12977 logs for every finished request (checked in the journal, 2026-12-05):
 #   slot print_timing: id N | task T | prompt eval time = X ms / N tokens (...)
@@ -40,9 +42,15 @@
 # true means the input was cut at 64 MiB and the report is incomplete.
 #
 # Safety, as for the other helpers: validated arguments, absolute tool paths, a fixed PATH,
-# bounded input and time (journalctl gets 30 s), and every value re-shaped by jq into a closed
+# bounded input and time (journalctl gets 30 s, the second read below 10 s), and every value re-shaped by jq into a closed
 # schema (numbers, dates, identifiers from an allowlisted alphabet). Bad arguments print
-# {"error": "..."} with exit status 0.
+# {"error": "..."} with exit status 0. A journal read that fails prints {"error": "journal read
+# failed"} (or "journal read timed out"), never an empty report: journalctl --grep exits 1 both
+# when nothing matches and when it fails, so a status 1 counts as "nothing matched" only when no
+# line came and the same read without --grep and without output (-n 0) succeeds.
+#
+# Run as a script, the tool paths below are fixed. The tests source this file and replace
+# JOURNALCTL with a stub before they call main (the same seam as llama-term.sh).
 
 set -uo pipefail
 export LC_ALL=C
@@ -53,7 +61,7 @@ readonly JQ=/usr/bin/jq
 readonly HEAD=/usr/bin/head
 readonly CAT=/usr/bin/cat
 readonly TIMEOUT=/usr/bin/timeout
-readonly JOURNALCTL=/usr/bin/journalctl
+JOURNALCTL=/usr/bin/journalctl
 readonly CAP=67108864
 readonly UNIT_RE='^(llama[A-Za-z0-9_-]{0,59}|(motri|milos)-llama-server-([0-9]{1,5}))$'
 readonly GREP='time = +[0-9.]+ ms / +[0-9]+ tokens|stop processing: n_tokens|spawning server instance with name=|load_model: loading model|^(\[[0-9]+\] )?[0-9.]+ [EW] |Failed with result'
@@ -63,11 +71,19 @@ die() {
   exit 0
 }
 
-[ "$#" -ge 1 ] && [ "$#" -le 3 ] || die "invalid arguments"
+main() {
+[ "$#" -ge 1 ] && [ "$#" -le 4 ] || die "invalid arguments"
+stdin=0
+if [ "$#" -ge 3 ] && [ "$3" = "-" ]; then
+  stdin=1
+  units_arg=${4-llama}
+else
+  [ "$#" -le 3 ] || die "invalid arguments"
+  units_arg=${3-llama}
+fi
 
 period=$1
 format=${2:-text}
-units_arg=${3:-motri-llama-server-8080,llama}
 
 case "$period" in
 today | yesterday) since=$period ;;
@@ -78,11 +94,6 @@ today | yesterday) since=$period ;;
 esac
 [ "$format" = "text" ] || [ "$format" = "json" ] || die "invalid format"
 
-stdin=0
-if [ "$units_arg" = "-" ]; then
-  stdin=1
-  units_arg=motri-llama-server-18080,milos-llama-server-18081,llama
-fi
 [[ "$units_arg" =~ ^[A-Za-z0-9_,-]{1,300}$ ]] || die "invalid units"
 case "$units_arg" in ,* | *, | *,,*) die "invalid units" ;; esac
 IFS=, read -r -a units <<<"$units_arg"
@@ -103,13 +114,29 @@ done
 units_json=$(printf '%s\n' "${units[@]}" | "$JQ" -R -n -c '[inputs]') || die "invalid units"
 
 source_lines() {
+  local rc
   if [ "$stdin" -eq 1 ]; then
     "$CAT"
-  else
-    "$TIMEOUT" -k 2 30 "$JOURNALCTL" --user --no-pager -o json \
-      --output-fields=MESSAGE,_PID,_SYSTEMD_USER_UNIT,USER_UNIT \
-      --since "$since" "${unit_flags[@]}" --grep "$GREP"
+    return
   fi
+  "$TIMEOUT" -k 2 30 "$JOURNALCTL" --user --no-pager -o json \
+    --output-fields=MESSAGE,_PID,_SYSTEMD_USER_UNIT,USER_UNIT \
+    --since "$since" "${unit_flags[@]}" --grep "$GREP"
+  rc=$?
+  # Status 1: nothing matched, or the read failed. The same read without --grep and without
+  # output tells them apart (it exits 0 when the journal can be read for these units). Status 1
+  # stays 1 then, and the report counts it as "nothing matched" only when no line came: lines and
+  # then status 1 are a read that failed part-way. A second read that fails keeps its own status
+  # when it timed out, and is a failed read (2) otherwise.
+  if [ "$rc" -eq 1 ]; then
+    "$TIMEOUT" -k 2 10 "$JOURNALCTL" --user --no-pager -q -n 0 --since "$since" "${unit_flags[@]}" >/dev/null
+    case $? in
+      0) ;;
+      124 | 137) rc=124 ;;
+      *) rc=2 ;;
+    esac
+  fi
+  return "$rc"
 }
 
 # The sentinel line carries the source's exit status; when it is missing the cap cut the input.
@@ -128,8 +155,9 @@ out=$({
     | sort_by(-.count, .unit, .what) | .[0:10];
 
   reduce (inputs | fromjson? | select(type == "object")) as $l
-    ({names: {}, open: {}, done: [], warn: {}, err: {}, fail: 0, end: null};
-     if ($l | keys) == ["__end"] and ($l.__end | type) == "number" then .end = $l.__end
+    ({names: {}, open: {}, done: [], warn: {}, err: {}, fail: 0, end: null, n: 0};
+     (if ($l | keys) == ["__end"] then . else .n += 1 end)
+     | if ($l | keys) == ["__end"] and ($l.__end | type) == "number" then .end = $l.__end
      elif ($l.MESSAGE | type) != "string" then .
      else
        # A unit logs as itself; the user manager logs about a unit ("Failed with result") as
@@ -184,6 +212,7 @@ out=$({
          end
      end)
   | if .end == 124 or .end == 137 then {error: "journal read timed out"}
+    elif .end != null and .end != 0 and (.end != 1 or .n > 0) then {error: "journal read failed"}
     else {
       v: 1, since: $since, units: $units, capped: (.end == null),
       rows: (.done | group_by([.day, .unit, .model]) | map(
@@ -234,3 +263,8 @@ printf '%s' "$out" | "$JQ" -r '
     (if .capped then "INPUT CAPPED at 64 MiB: this report is incomplete" else empty end)
   end
 '
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
