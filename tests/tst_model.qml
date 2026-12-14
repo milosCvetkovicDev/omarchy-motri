@@ -512,8 +512,7 @@ TestCase {
     compare(Model.startSwap(held, { action: "load", port: 18081, model: "inkling-mini" }, {}, 10000, 9000, 4000).run.action,
             "stop")
     var mapped = Model.validate(raw([single(18080), offService(18081)]))
-    compare(Model.startSwap(mapped, { action: "start", port: 18081 }, { "18081": "router" }, 10000, 9000, 4000,
-                            { "18081": "llama" }).run.action,
+    compare(Model.startSwap(mapped, { action: "start", port: 18081 }, { "18081": "router" }, 10000, 9000, 4000).run.action,
             "stop")
     compare(Model.ctlArgs("check", 18080, "", {}, "/opt/llama/llama-server"), ["check", "18080", "/opt/llama/llama-server"])
     compare(Model.ctlArgs("check", 18080, "", {}, ""), null)
@@ -526,7 +525,7 @@ TestCase {
       return Model.validate(raw([offAt(18080), router(18081, models.map(function(id) { return m(id, "loaded") })),
                                  router(18082, [m("gemma", "loaded")])]))
     }
-    var r = Model.startSwap(held(["qwen-a", "qwen-b"]), { action: "start", port: 18080 }, {}, 10000, 9000, 4000, {})
+    var r = Model.startSwap(held(["qwen-a", "qwen-b"]), { action: "start", port: 18080 }, {}, 10000, 9000, 4000)
     compare(r.swap.steps.map(function(s) { return s.action + " " + s.port + " " + s.model }),
             ["check 18080 ", "unload 18081 qwen-a", "unload 18081 qwen-b", "unload 18082 gemma", "start 18080 "])
     var checked = Model.stepExit(r.swap, 0, 0, 11000).swap
@@ -543,20 +542,22 @@ TestCase {
     }
   }
 
-  // Issue 3: the commands follow the units setting, so the check step does too, also while the
-  // last poll still shows the unit of the setting before it
-  function test_swap_check_follows_the_units_setting() {
-    var start = { action: "start", port: 18080 }
-    var hints = { "18080": "single" }
-    var inkling = router(18081, [m("inkling-mini", "loaded")])
-    var justMapped = Model.validate(raw([offAt(18080), inkling]))
-    compare(Model.startSwap(justMapped, start, hints, 10000, 9000, 4000, { "18080": "llama-qwen" }).swap.steps,
-            [{ action: "unload", port: 18081, model: "inkling-mini" }, { action: "start", port: 18080, model: "" }])
-    var justUnmapped = Model.validate(raw([offService(18080), inkling]))
-    compare(Model.startSwap(justUnmapped, start, hints, 10000, 9000, 4000, {}).run,
-            { action: "check", port: 18080, model: "" })
-    // another port's unit says nothing about this one
-    compare(Model.startSwap(justUnmapped, start, hints, 10000, 9000, 4000, { "18081": "llama" }).run.action, "check")
+  // Issue 3 and PR 5 review 1: the commands follow the current ports and units, so a status that was
+  // asked for with others decides nothing: no plan, no check step, no restart, until a new poll
+  function test_status_of_other_settings_is_no_status() {
+    compare(Model.statusAt(9000, "18080 18080=llama", "18080 18080=llama"), 9000)
+    compare(Model.statusAt(9000, "18080 ", "18080 18080=llama"), 0, "a unit was mapped")
+    compare(Model.statusAt(9000, "18080 18080=llama", "18080 "), 0, "a unit was unmapped")
+    var stale = "The status is not fresh; checking again. Click once more in a moment."
+    // 18080 was just mapped: this poll still calls it a transient port, so a known single server
+    var mapped = Model.validate(raw([offAt(18080), router(18081, [m("inkling-mini", "loaded")])]))
+    var r = Model.startSwap(mapped, { action: "start", port: 18080 }, {}, 10000, 0, 4000)
+    compare([r.swap, r.run, r.flash, r.poll], [null, null, stale, true])
+    // 18080 was just unmapped: its restart would run serverProgram, not the unit this poll saw. A
+    // merely old status does not stop the restart of a mapped single server, as before
+    var unmapped = Model.validate(raw([single(18080, { unit: "llama-qwen", unitKind: "service", owner: "llama-qwen" })]))
+    compare(Model.restartBlocked(unmapped, 18080, {}, 100000, 0, 10000), stale)
+    compare(Model.restartBlocked(unmapped, 18080, {}, 100000, 50000, 10000), "")
   }
 
   // ---- PR 5 review R2-5: a click goes to the row that was pressed, or nowhere ----

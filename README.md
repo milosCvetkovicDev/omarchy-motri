@@ -252,7 +252,7 @@ name the widget does not read for that port (a switch cannot stop that one): it 
 where the widget cannot see it, so the message names it and how to stop it. Starts, loads and the restarts
 above are also refused while those units cannot be listed.
 A click is also refused, and a fresh poll started, when the last status is older than two poll
-intervals.
+intervals, or was read with other `ports` or `units` than the settings have now.
 
 A switch lives only in the running widget. A plugin reload or shell restart in the middle of one
 drops it: a model already stopped or unloaded stays that way, the target is not started or
@@ -260,8 +260,8 @@ loaded, and the panel does not remember or mention it afterwards. Check the pane
 target by hand.
 
 It runs only on a click, one action at a time; a second click while one runs is ignored. A click
-on a model's row runs nothing when a poll put another model in that row between the press and the
-release, and the panel says so. A holder
+on a model's row runs nothing when a poll put another model in that row, or changed the number of
+rows, between the press and the release, and the panel says so. A holder
 the widget cannot stop (a server started outside any known unit) blocks the switch with a message
 instead of being worked around. Starting a router is planned like any start, because its preset
 can load a model on startup (`load-on-startup`), which the widget cannot see in advance. For the

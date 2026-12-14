@@ -31,6 +31,9 @@ BarWidget {
     || (root.dir === "" ? "the plugin folder is not a local path the helpers can run from" : "")
   readonly property string portsArg: portsCfg.ports.join(",")
   readonly property string unitsArg: Model.unitsArg(unitsCfg.map)
+  // What a poll asks for. A status that was asked for with other ports or units decides no click:
+  // the commands follow the current settings (Model.statusAt)
+  readonly property string asking: portsArg + " " + unitsArg
   readonly property int pollMs: 1000 * Model.clampInt(setting("pollSeconds", 3), 2, 60, 3)
 
   // Fixture state for `omarchy agent look plugin <dir> --set demo=<name>` (Model.demo): no helper
@@ -38,7 +41,7 @@ BarWidget {
   property string demo: ""
 
   property var info: null         // last validated status (Model.validate)
-  property real infoAt: 0         // when the poll behind `info` started (ms)
+  property real infoAt: 0         // when the poll behind `info` started (ms); 0: see Model.statusAt
   property var gpu: null          // GPU sample of the last answer (full polls only, else null)
   property var rates: ({})        // live tokens/s per instance key
   property var samples: ({})      // last n_decoded sample per instance key
@@ -104,6 +107,7 @@ BarWidget {
       return
     }
     infoProc.startedAt = Date.now()
+    infoProc.askedFor = root.asking
     infoProc.mode = root.opened ? "full" : "bar"
     infoProc.command = ["/usr/bin/bash", root.dir + "/bin/llama-info.sh", root.portsArg, infoProc.mode]
       .concat(root.unitsArg !== "" ? [root.unitsArg] : [])
@@ -124,7 +128,8 @@ BarWidget {
     root.gpu = Model.gpuAfter(v)
     root.info = v
     root.updatedAt = Qt.formatTime(new Date(), "HH:mm:ss")
-    root.advanceSwap(now)
+    // a status for other ports or units (statusAt) moves no switch on; the next poll does
+    if (startedAt > 0) root.advanceSwap(now)
   }
 
   // A demo name sets its fixture; clearing it returns to the state before the first poll, and the
@@ -181,7 +186,7 @@ BarWidget {
       return
     }
     var r = Model.startSwap(root.info, { action: action, port: port, model: model || "" }, root.roles,
-                            Date.now(), root.infoAt, 2 * pollTimer.interval, root.unitsCfg.map)
+                            Date.now(), root.infoAt, 2 * pollTimer.interval)
     if (r.flash) root.setFlash(r.flash)
     if (r.poll) root.poll()
     if (r.swap === null || r.run === null) return
@@ -273,6 +278,7 @@ BarWidget {
 
   onBarChanged: injectPanel()
   onDemoChanged: applyDemo()
+  onAskingChanged: root.infoAt = 0
   onOpenedChanged: {
     if (opened) poll()
   }
@@ -287,6 +293,7 @@ BarWidget {
     id: infoProc
     property string mode: "bar"
     property real startedAt: 0
+    property string askedFor: ""
     clearEnvironment: true
     environment: root.helperEnv
     property string buf: ""
@@ -315,8 +322,9 @@ BarWidget {
       infoProc.buf = ""
       infoProc.overflow = false
       if (root.demo !== "") return
+      var startedAt = Model.statusAt(infoProc.startedAt, infoProc.askedFor, root.asking)
       if (over) {
-        root.accept({ error: "helper output too large" }, infoProc.startedAt)
+        root.accept({ error: "helper output too large" }, startedAt)
         return
       }
       var parsed = null
@@ -325,7 +333,7 @@ BarWidget {
       } catch (e) {
         parsed = { error: "unreadable helper output" }
       }
-      root.accept(parsed, infoProc.startedAt)
+      root.accept(parsed, startedAt)
     }
   }
 

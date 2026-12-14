@@ -18,6 +18,25 @@ Item {
     key: "18081/inkling-mini"
   }
 
+  // Rows as in LlamaServer.qml: a count model, and each row's key read by index
+  property var models: []
+  property int rowClicks: 0
+  property int rowDrops: 0
+  Column {
+    y: 40
+    Repeater {
+      id: rows
+      model: window.models.length
+      LlamaChip {
+        required property int index
+        text: "load"
+        key: window.models[index] || ""
+        onClicked: window.rowClicks++
+        onDropped: window.rowDrops++
+      }
+    }
+  }
+
   SignalSpy { id: clicks; target: chip; signalName: "clicked" }
   SignalSpy { id: drops; target: chip; signalName: "dropped" }
 
@@ -31,6 +50,10 @@ Item {
       chip.key = "18081/inkling-mini"
       clicks.clear()
       drops.clear()
+      window.models = []
+      wait(0)
+      window.rowClicks = 0
+      window.rowDrops = 0
     }
 
     function outcome() {
@@ -75,6 +98,32 @@ Item {
       chip.x = 300
       mouseRelease(window, 20, 20)
       compare(outcome(), "0 clicked, 1 dropped")
+    }
+
+    // PR 5 review 2: a list of another length removes or rebuilds rows, the pressed one with them
+    function test_row_gone_while_pressed_data() {
+      return [{ tag: "shorter", after: ["a"] }, { tag: "empty", after: [] },
+              { tag: "longer, another first", after: ["c", "a", "b"] }]
+    }
+    function test_row_gone_while_pressed(data) {
+      window.models = ["a", "b"]
+      wait(0)
+      var at = rows.itemAt(1).mapToItem(window, 5, 5)
+      mousePress(window, at.x, at.y)
+      window.models = data.after
+      mouseRelease(window, at.x, at.y)
+      wait(0)
+      compare(window.rowClicks + " clicked, " + window.rowDrops + " dropped", "0 clicked, 1 dropped")
+    }
+    // rows that go while nothing is pressed say nothing
+    function test_rows_gone_without_a_press() {
+      window.models = ["a", "b"]
+      wait(0)
+      var at = rows.itemAt(1).mapToItem(window, 5, 5)
+      mouseClick(window, at.x, at.y)
+      window.models = ["a"]
+      wait(0)
+      compare(window.rowClicks + " clicked, " + window.rowDrops + " dropped", "1 clicked, 0 dropped")
     }
 
     // Dragging off the chip to take a click back, with the list as it was, needs no message

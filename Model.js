@@ -660,10 +660,18 @@ function plan(info, target, hints) {
   }
 }
 
+// The infoAt of a status, for startSwap() and restartBlocked(): when its poll started, or 0 (no
+// status yet) when the poll asked for other ports or units than the settings name now. Its units
+// are then not the ones a command would act on.
+function statusAt(startedAt, askedFor, asking) {
+  return askedFor === asking ? startedAt : 0
+}
+
 // Why "restart" on a port is refused ("" when it may run). A single server's restart reloads only
 // the model it already holds. A router's restart may load the models its preset marks
 // load-on-startup (see plan()), so it waits until nothing on another port holds the GPU and every
 // other port's state is known. Its own models go down with it, so they do not count. Given `now`,
+// no restart is decided without a status for the current settings (infoAt 0, see statusAt), and
 // a router's restart is decided on a fresh status only, as startSwap() decides a start. A
 // transient unit's restart is decided the same way: it runs the current serverProgram, which may
 // not be the program that started the server, so it may load another model or start a router.
@@ -672,7 +680,8 @@ function restartBlocked(info, port, hints, now, infoAt, maxAgeMs) {
   var srv = serverOf(info, port)
   if (!srv) return "invalid target"
   var transient = srv.unitKind !== "service"
-  if (!transient && roleFor(srv, hints) !== "router") return ""
+  var seen = now === undefined || infoAt > 0
+  if (seen && !transient && roleFor(srv, hints) !== "router") return ""
   if (now !== undefined && (typeof infoAt !== "number" || !(infoAt > 0) || now - infoAt > maxAgeMs))
     return "The status is not fresh; checking again. Click once more in a moment."
   var unknown = unknownPorts(info, hints).filter(function(u) { return u.port !== srv.port })
@@ -749,9 +758,9 @@ function withSwap(swap, changes) {
 }
 
 // A click on start or load. The plan is made only on a status younger than maxAgeMs (two poll
-// intervals); an older one asks for a fresh poll first. unitsMap is the current `units` setting.
+// intervals); an older one asks for a fresh poll first.
 // -> {swap: new swap | null, run: first step | null, flash: text for the panel, poll: bool}
-function startSwap(info, target, hints, now, infoAt, maxAgeMs, unitsMap) {
+function startSwap(info, target, hints, now, infoAt, maxAgeMs) {
   var out = { swap: null, run: null, flash: "", poll: false }
   if (typeof infoAt !== "number" || !(infoAt > 0) || now - infoAt > maxAgeMs) {
     out.flash = "The status is not fresh; checking again. Click once more in a moment."
@@ -768,12 +777,11 @@ function startSwap(info, target, hints, now, infoAt, maxAgeMs, unitsMap) {
     return out
   }
   // A switch that ends in a transient start first runs the start's program checks alone
-  // (llama-ctl.sh check), so a program that would fail stops the switch before anything is
-  // released. ctlArgs() builds the start from the units setting, so that decides it here too: the
-  // last poll may still show the unit of the setting before it
+  // (llama-ctl.sh check), so a program that would fail stops the switch before anything is released
   var steps = p.steps
   var last = steps[steps.length - 1]
-  if (p.switching && last.action === "start" && unitFor(last.port, unitsMap).kind !== "service")
+  var dest = serverOf(info, last.port)
+  if (p.switching && last.action === "start" && dest && dest.unitKind !== "service")
     steps = [{ action: "check", port: last.port, model: "" }].concat(steps)
   out.swap = { steps: steps, index: 0, phase: "run", since: now, failed: "", ran: 0, label: p.label,
                target: { action: target.action, port: target.port, model: target.model, name: target.name } }

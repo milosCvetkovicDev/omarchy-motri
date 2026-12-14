@@ -1128,9 +1128,15 @@ fi
 # Issue 3: a click dropped because the rows moved says so, on every chip that has a row's key
 expect "qml: each chip with a row's key flashes when its click is dropped (chips with a key / with the flash)" \
   "$(grep -cE '^ +key: modelBlock\.m\.key$' "$root/LlamaServer.qml")/$(grep -cE '^ +onDropped: root\.host\.setFlash\(Model\.LIST_CHANGED\)$' "$root/LlamaServer.qml")" "3/3"
-# Issue 3: the swap guard gets the units setting the commands are built from
-expect "qml: startSwap gets the current units map" \
-  "$(grep -cF -- 'Date.now(), root.infoAt, 2 * pollTimer.interval, root.unitsCfg.map)' "$root/BarWidget.qml")" 1
+# Issue 3 and PR 5 review 1: a status asked for with other ports or units is no status for a click,
+# both the one already there and the one a running poll still brings, and moves no switch on
+expect "qml: changed ports or units void the last status and the running poll's" \
+  "$(grep -cxF -- '  readonly property string asking: portsArg + " " + unitsArg' "$root/BarWidget.qml")$(
+    grep -cxF -- '  onAskingChanged: root.infoAt = 0' "$root/BarWidget.qml")$(
+    grep -cxF -- '    infoProc.askedFor = root.asking' "$root/BarWidget.qml")$(
+    grep -cxF -- '      var startedAt = Model.statusAt(infoProc.startedAt, infoProc.askedFor, root.asking)' "$root/BarWidget.qml")$(
+    grep -cxF -- '    if (startedAt > 0) root.advanceSwap(now)' "$root/BarWidget.qml")/$(
+    grep -cF -- 'infoProc.startedAt)' "$root/BarWidget.qml")" "11111/0"
 
 # ---- README: the programs the plugin runs (issue 4) ----
 # programs <file>...: every program those files name by its /usr/bin path
