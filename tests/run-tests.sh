@@ -50,7 +50,8 @@ cleanup() {
   /usr/bin/rm -f -- "$tmp/pwned" "$tmp/audit/bad.qml" "$tmp/audit/good.qml" "$tmp/ctl.err"
   /usr/bin/rmdir -- "$tmp/audit" 2>/dev/null
   /usr/bin/rm -f -- "$tmp/term/launcher-none" "$tmp/term/launcher-ok" "$tmp/term/launcher-old" "$tmp/term/term" \
-    "$tmp/term/notifier" "$tmp/term/notifier-slow" "$tmp/term/log"
+    "$tmp/term/notifier" "$tmp/term/notifier-slow" "$tmp/term/log" \
+    "$tmp/term/wrapper-silent" "$tmp/term/wrapper-named"
   /usr/bin/rmdir -- "$tmp/term" 2>/dev/null
   /usr/bin/rm -f -- "$tmp/jr/nomatch" "$tmp/jr/fail" "$tmp/jr/other" "$tmp/jr/lines" "$tmp/jr/slow" \
     "$tmp/jr/fixture" "$tmp/jr/log" "$tmp/jr/partial" "$tmp/jr/slow2"
@@ -898,12 +899,15 @@ expect "ctl unload: nothing listening -> exit 1" "$?" 1
 # PATH=/usr/bin). Then the direct terminals are tried, and with none the notice is sent. Stubs
 # under $tmp stand in for the launcher, a terminal and notify-send; each logs how it was called.
 /usr/bin/mkdir -- "$tmp/term"
-for stub in launcher-none launcher-ok launcher-old term notifier notifier-slow; do
+for stub in launcher-none launcher-ok launcher-old wrapper-silent wrapper-named term notifier notifier-slow; do
   case $stub in
     launcher-none) body='[ "${1:-}" = --print-id ] && exit 1; echo "launched $*" >>"${0%/*}/log"; exit 1' ;;
     launcher-ok) body='[ "${1:-}" = --print-id ] && { echo t.desktop; exit 0; }; echo "launched $*" >>"${0%/*}/log"' ;;
     # a launcher from before the probe option: it would take any first word for the command
     launcher-old) body='echo "launched $*" >>"${0%/*}/log"' ;;
+    # wrapper scripts around the launcher above that knows the option
+    wrapper-silent) body='exec "${0%/*}/launcher-ok" "$@"' ;;
+    wrapper-named) body='exec "${0%/*}/launcher-ok" "$@"   # passes --print-id on' ;;
     term) body='echo "term $*" >>"${0%/*}/log"' ;;
     notifier) body='echo "notice $*" >>"${0%/*}/log"' ;;
     notifier-slow) body='/usr/bin/sleep 30; echo "late notice" >>"${0%/*}/log"' ;;
@@ -934,6 +938,17 @@ expect "term: an older launcher is not probed; a direct terminal runs the comman
 expect "term: an older launcher is the last resort before the notice" \
   "$(term_run "$tmp/term/launcher-old" "$tmp/term/notifier" "$tmp/term/absent" -- /usr/bin/journalctl -f)" \
   "launched /usr/bin/journalctl -f"
+# Issue 3: a wrapper script that does not name the option cannot be told from an older launcher, so
+# it is treated as one; naming it, in a comment too, is enough (README, Requirements)
+expect "term: a wrapper that does not name --print-id comes after the direct terminals" \
+  "$(term_run "$tmp/term/wrapper-silent" "$tmp/term/notifier" "$tmp/term/term" -- /usr/bin/journalctl -f)" \
+  "term -e /usr/bin/journalctl -f"
+expect "term: that wrapper still runs the command when there is no direct terminal" \
+  "$(term_run "$tmp/term/wrapper-silent" "$tmp/term/notifier" "$tmp/term/absent" -- /usr/bin/journalctl -f)" \
+  "launched /usr/bin/journalctl -f"
+expect "term: a wrapper that names --print-id is asked first" \
+  "$(term_run "$tmp/term/wrapper-named" "$tmp/term/notifier" "$tmp/term/term" -- /usr/bin/journalctl -f)" \
+  "launched /usr/bin/journalctl -f"
 # PR 5 review R2-10: the command must be there and start with an absolute path, so no launcher or
 # terminal can read it as an option; anything else runs nothing and sends no notice
 for argv in "" "journalctl -f" "-e /usr/bin/journalctl" "--print-id"; do
@@ -955,6 +970,14 @@ if QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input "$here/tst_mo
 else
   fail "Model.js tests"
   grep -E 'FAIL|Totals|error' "$tmp/qmltest.log" | head -n 30
+fi
+# LlamaChip.qml needs the shell's qs.Commons; tests/stubs has the one function it uses
+if QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -import "$here/stubs" -input "$here/tst_chip.qml" \
+  >"$tmp/qmltest.log" 2>&1; then
+  pass "LlamaChip.qml: $(grep -E '^Totals:' "$tmp/qmltest.log")"
+else
+  fail "LlamaChip.qml tests"
+  grep -E -A 2 'FAIL|Totals|error|not installed' "$tmp/qmltest.log" | head -n 40
 fi
 /usr/bin/rm -f -- "$tmp/qmltest.log"
 
@@ -1102,6 +1125,37 @@ if grep -qF 'modelBlock.m.key !== "" && modelBlock.m.key === root.selectedKey' -
 else
   fail "qml: LlamaServer.qml can draw the placeholder row as selected"
 fi
+# Issue 3: a click dropped because the rows moved says so, on every chip that has a row's key
+expect "qml: each chip with a row's key flashes when its click is dropped (chips with a key / with the flash)" \
+  "$(grep -cE '^ +key: modelBlock\.m\.key$' "$root/LlamaServer.qml")/$(grep -cE '^ +onDropped: root\.host\.setFlash\(Model\.LIST_CHANGED\)$' "$root/LlamaServer.qml")" "3/3"
+# Issue 3: the swap guard gets the units setting the commands are built from
+expect "qml: startSwap gets the current units map" \
+  "$(grep -cF -- 'Date.now(), root.infoAt, 2 * pollTimer.interval, root.unitsCfg.map)' "$root/BarWidget.qml")" 1
+
+# ---- README: the programs the plugin runs (issue 4) ----
+# programs <file>...: every program those files name by its /usr/bin path
+programs() { grep -ohE '/usr/bin/[a-z0-9-]+' -- "$@" | sort -u; }
+# unnamed <text>: the programs on stdin that the text does not show as `name`, `name arguments` or
+# `/usr/bin/name`
+unnamed() {
+  local prog
+  while IFS= read -r prog; do
+    prog=${prog##*/}
+    grep -qE -- "\`(/usr/bin/)?$prog[\` ]" <<<"$1" || printf '%s ' "$prog"
+  done
+}
+requirements=$(sed -n '/^## Requirements$/,/^## Install$/p' "$root/README.md")
+processes=$(sed -n '/^- Processes:/,/^$/p' "$root/README.md")
+all=$(programs "$root"/bin/*.sh "$root"/*.qml "$root/Model.js")
+# control: the lists and the two parts of the README were found, and a missing name is reported
+expect "readme: the check sees the programs, and reports one that is missing" \
+  "$(grep -cxE '/usr/bin/(curl|grep|wl-copy|xdg-open)' <<<"$all")/$(unnamed "$requirements" <<<"/usr/bin/nosuch")/$(unnamed "$processes" <<<"/usr/bin/curl")" \
+  "4/nosuch /"
+expect "readme: Requirements names every program the plugin runs" "$(unnamed "$requirements" <<<"$all")" ""
+# what the widget itself runs: not llama-report.sh, and bash and the four terminals go without saying
+expect "readme: Processes names every program the widget runs" \
+  "$(programs "$root"/bin/llama-{info,ctl,term}.sh "$root"/*.qml "$root/Model.js" \
+    | grep -vxE '/usr/bin/(bash|ghostty|alacritty|kitty|foot)' | unnamed "$processes")" ""
 
 # ---- llama-report.sh: per-request history from the journal (fixture on stdin, no journal read) ----
 report="$root/bin/llama-report.sh"

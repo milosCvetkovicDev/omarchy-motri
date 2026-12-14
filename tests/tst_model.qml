@@ -512,10 +512,51 @@ TestCase {
     compare(Model.startSwap(held, { action: "load", port: 18081, model: "inkling-mini" }, {}, 10000, 9000, 4000).run.action,
             "stop")
     var mapped = Model.validate(raw([single(18080), offService(18081)]))
-    compare(Model.startSwap(mapped, { action: "start", port: 18081 }, { "18081": "router" }, 10000, 9000, 4000).run.action,
+    compare(Model.startSwap(mapped, { action: "start", port: 18081 }, { "18081": "router" }, 10000, 9000, 4000,
+                            { "18081": "llama" }).run.action,
             "stop")
     compare(Model.ctlArgs("check", 18080, "", {}, "/opt/llama/llama-server"), ["check", "18080", "/opt/llama/llama-server"])
     compare(Model.ctlArgs("check", 18080, "", {}, ""), null)
+  }
+
+  // Issue 3: the release steps follow the order of the ports and of each router's models. The same
+  // releases in another order are the same plan, so the switch goes on; other releases still stop it
+  function test_swap_check_ignores_the_release_order() {
+    function held(models) {
+      return Model.validate(raw([offAt(18080), router(18081, models.map(function(id) { return m(id, "loaded") })),
+                                 router(18082, [m("gemma", "loaded")])]))
+    }
+    var r = Model.startSwap(held(["qwen-a", "qwen-b"]), { action: "start", port: 18080 }, {}, 10000, 9000, 4000, {})
+    compare(r.swap.steps.map(function(s) { return s.action + " " + s.port + " " + s.model }),
+            ["check 18080 ", "unload 18081 qwen-a", "unload 18081 qwen-b", "unload 18082 gemma", "start 18080 "])
+    var checked = Model.stepExit(r.swap, 0, 0, 11000).swap
+    var t = Model.swapTick(checked, held(["qwen-b", "qwen-a"]), {}, 12000, 30000)
+    compare(t.swap.failed, "")
+    compare(t.run, { action: "unload", port: 18081, model: "qwen-a" })
+    compare(t.swap.steps, r.swap.steps, "the steps shown to the user stay the planned ones")
+    // as many releases, but one of another model; one more; one fewer
+    var other = [["qwen-a", "qwen-c"], ["qwen-b", "qwen-a", "qwen-c"], ["qwen-b"]]
+    for (var i = 0; i < other.length; i++) {
+      t = Model.swapTick(checked, held(other[i]), {}, 12000, 30000)
+      compare(t.run, null, other[i].join())
+      compare(t.swap.failed, "the status changed after the check, so nothing was released", other[i].join())
+    }
+  }
+
+  // Issue 3: the commands follow the units setting, so the check step does too, also while the
+  // last poll still shows the unit of the setting before it
+  function test_swap_check_follows_the_units_setting() {
+    var start = { action: "start", port: 18080 }
+    var hints = { "18080": "single" }
+    var inkling = router(18081, [m("inkling-mini", "loaded")])
+    var justMapped = Model.validate(raw([offAt(18080), inkling]))
+    compare(Model.startSwap(justMapped, start, hints, 10000, 9000, 4000, { "18080": "llama-qwen" }).swap.steps,
+            [{ action: "unload", port: 18081, model: "inkling-mini" }, { action: "start", port: 18080, model: "" }])
+    var justUnmapped = Model.validate(raw([offService(18080), inkling]))
+    compare(Model.startSwap(justUnmapped, start, hints, 10000, 9000, 4000, {}).run,
+            { action: "check", port: 18080, model: "" })
+    // another port's unit says nothing about this one
+    compare(Model.startSwap(justUnmapped, start, hints, 10000, 9000, 4000, { "18081": "llama" }).run.action, "check")
   }
 
   // ---- PR 5 review R2-5: a click goes to the row that was pressed, or nowhere ----

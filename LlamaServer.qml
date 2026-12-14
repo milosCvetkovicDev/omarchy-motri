@@ -219,6 +219,7 @@ Column {
             visible: modelBlock.loaded && modelBlock.m.key !== root.selectedKey
             text: "use"
             key: modelBlock.m.key
+            onDropped: root.host.setFlash(Model.LIST_CHANGED)
             fg: root.fg
             accent: root.accent
             fontFamily: root.fontFamily
@@ -230,6 +231,7 @@ Column {
             visible: !root.locked && ["unloaded", "failed", "sleeping"].indexOf(modelBlock.m.state) >= 0
             text: root.loadLabel(modelBlock.m)
             key: modelBlock.m.key
+            onDropped: root.host.setFlash(Model.LIST_CHANGED)
             fg: root.fg
             accent: root.chipAccent(root.planFor("load", modelBlock.m.model), text)
             fontFamily: root.fontFamily
@@ -241,6 +243,7 @@ Column {
             visible: !root.locked && Model.canUnload(modelBlock.m)
             text: "unload"
             key: modelBlock.m.key
+            onDropped: root.host.setFlash(Model.LIST_CHANGED)
             fg: root.fg
             accent: root.urgent
             fontFamily: root.fontFamily

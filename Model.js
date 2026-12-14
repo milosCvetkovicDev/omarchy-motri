@@ -16,6 +16,8 @@ var MAX_MODELS = 16
 var SWAP_TIMEOUT_MS = 90000
 // Shown when a port without a unit has nothing to start it with (no or no valid serverProgram)
 var NO_PROGRAM = "No server program: set serverProgram to start a port without a unit."
+// Shown when a click on a model row is dropped (LlamaChip.qml)
+var LIST_CHANGED = "The model list changed under the click, so nothing ran. Click again."
 
 // "skipped": the helper did not ask this port (its shared time budget ran out)
 var SERVER = ["ready", "loading", "foreign", "off", "timeout", "skipped", "error"]
@@ -747,9 +749,9 @@ function withSwap(swap, changes) {
 }
 
 // A click on start or load. The plan is made only on a status younger than maxAgeMs (two poll
-// intervals); an older one asks for a fresh poll first.
+// intervals); an older one asks for a fresh poll first. unitsMap is the current `units` setting.
 // -> {swap: new swap | null, run: first step | null, flash: text for the panel, poll: bool}
-function startSwap(info, target, hints, now, infoAt, maxAgeMs) {
+function startSwap(info, target, hints, now, infoAt, maxAgeMs, unitsMap) {
   var out = { swap: null, run: null, flash: "", poll: false }
   if (typeof infoAt !== "number" || !(infoAt > 0) || now - infoAt > maxAgeMs) {
     out.flash = "The status is not fresh; checking again. Click once more in a moment."
@@ -766,11 +768,12 @@ function startSwap(info, target, hints, now, infoAt, maxAgeMs) {
     return out
   }
   // A switch that ends in a transient start first runs the start's program checks alone
-  // (llama-ctl.sh check), so a program that would fail stops the switch before anything is released
+  // (llama-ctl.sh check), so a program that would fail stops the switch before anything is
+  // released. ctlArgs() builds the start from the units setting, so that decides it here too: the
+  // last poll may still show the unit of the setting before it
   var steps = p.steps
   var last = steps[steps.length - 1]
-  var dest = serverOf(info, last.port)
-  if (p.switching && last.action === "start" && dest && dest.unitKind !== "service")
+  if (p.switching && last.action === "start" && unitFor(last.port, unitsMap).kind !== "service")
     steps = [{ action: "check", port: last.port, model: "" }].concat(steps)
   out.swap = { steps: steps, index: 0, phase: "run", since: now, failed: "", ran: 0, label: p.label,
                target: { action: target.action, port: target.port, model: target.model, name: target.name } }
@@ -796,6 +799,16 @@ function withoutNothingChanged(why) {
   return String(why).replace(/ Nothing was changed\.$/, "").replace(/ Nothing was changed; try/, " Try")
 }
 
+// The same releases, in any order, before the same last step. The order of the releases follows the
+// ports and each router's model list, and which goes first does not matter
+function sameSteps(a, b) {
+  function key(steps) {
+    var k = steps.map(function(s) { return JSON.stringify([s.action, s.port, s.model]) })
+    return JSON.stringify([k.slice(0, -1).sort(), k.slice(-1)])
+  }
+  return key(a) === key(b)
+}
+
 // After each poll. After the program check, and before the LAST step, the plan is made again on
 // this poll: if another model took the GPU meanwhile, or a port's state is unknown, the switch
 // fails and nothing more runs.
@@ -817,7 +830,7 @@ function swapTick(swap, info, hints, now, timeoutMs) {
   var s = swap.steps[i]
   var again
   // The check ran on its own: before anything is released, the plan is made again on this poll
-  // and must still give the same steps
+  // and must still give the same steps (sameSteps)
   if (step.action === "check") {
     again = plan(info, swap.target, hints)
     if (!again.blocked && again.steps.length === 0) {
@@ -825,7 +838,7 @@ function swapTick(swap, info, hints, now, timeoutMs) {
       out.flash = again.label
       return out
     }
-    if (again.blocked || JSON.stringify(again.steps) !== JSON.stringify(swap.steps.slice(i))) {
+    if (again.blocked || !sameSteps(again.steps, swap.steps.slice(i))) {
       // failureText says "Nothing else was changed", so the reason does not say it too
       out.swap = withSwap(swap, { failed: again.blocked
         ? "stopped before anything was released: " + withoutNothingChanged(again.blocked)

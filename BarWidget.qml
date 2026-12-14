@@ -181,7 +181,7 @@ BarWidget {
       return
     }
     var r = Model.startSwap(root.info, { action: action, port: port, model: model || "" }, root.roles,
-                            Date.now(), root.infoAt, 2 * pollTimer.interval)
+                            Date.now(), root.infoAt, 2 * pollTimer.interval, root.unitsCfg.map)
     if (r.flash) root.setFlash(r.flash)
     if (r.poll) root.poll()
     if (r.swap === null || r.run === null) return
