@@ -23,7 +23,9 @@ open_terminal() {
   # and exits 1 when none is left, before it opens anything. --print-id makes the same choice
   # without opening a terminal, so a launcher that would find nothing is passed over. A launcher
   # from before that option would take it for the command to run, so it is asked only when its own
-  # file names the option; one that does not comes last, after the direct terminals.
+  # file names the option; one that does not comes last, after the direct terminals. A wrapper
+  # script that only passes its arguments on looks the same as such a launcher, so it comes last
+  # too, unless its text names the option (a comment is enough).
   if [ -x "$launcher" ] && /usr/bin/grep -qF -- --print-id "$launcher" 2>/dev/null; then
     if /usr/bin/timeout -k 1 5 "$launcher" --print-id >/dev/null 2>&1; then
       exec "$launcher" "$@"

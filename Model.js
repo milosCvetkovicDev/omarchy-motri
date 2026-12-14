@@ -16,6 +16,8 @@ var MAX_MODELS = 16
 var SWAP_TIMEOUT_MS = 90000
 // Shown when a port without a unit has nothing to start it with (no or no valid serverProgram)
 var NO_PROGRAM = "No server program: set serverProgram to start a port without a unit."
+// Shown when a click on a model row is dropped (LlamaChip.qml)
+var LIST_CHANGED = "The model list changed under the click, so nothing ran. Click again."
 
 // "skipped": the helper did not ask this port (its shared time budget ran out)
 var SERVER = ["ready", "loading", "foreign", "off", "timeout", "skipped", "error"]
@@ -658,10 +660,18 @@ function plan(info, target, hints) {
   }
 }
 
+// The infoAt of a status, for startSwap() and restartBlocked(): when its poll started, or 0 (no
+// status yet) when the poll asked for other ports or units than the settings name now. Its units
+// are then not the ones a command would act on.
+function statusAt(startedAt, askedFor, asking) {
+  return askedFor === asking ? startedAt : 0
+}
+
 // Why "restart" on a port is refused ("" when it may run). A single server's restart reloads only
 // the model it already holds. A router's restart may load the models its preset marks
 // load-on-startup (see plan()), so it waits until nothing on another port holds the GPU and every
 // other port's state is known. Its own models go down with it, so they do not count. Given `now`,
+// no restart is decided without a status for the current settings (infoAt 0, see statusAt), and
 // a router's restart is decided on a fresh status only, as startSwap() decides a start. A
 // transient unit's restart is decided the same way: it runs the current serverProgram, which may
 // not be the program that started the server, so it may load another model or start a router.
@@ -670,7 +680,8 @@ function restartBlocked(info, port, hints, now, infoAt, maxAgeMs) {
   var srv = serverOf(info, port)
   if (!srv) return "invalid target"
   var transient = srv.unitKind !== "service"
-  if (!transient && roleFor(srv, hints) !== "router") return ""
+  var seen = now === undefined || infoAt > 0
+  if (seen && !transient && roleFor(srv, hints) !== "router") return ""
   if (now !== undefined && (typeof infoAt !== "number" || !(infoAt > 0) || now - infoAt > maxAgeMs))
     return "The status is not fresh; checking again. Click once more in a moment."
   var unknown = unknownPorts(info, hints).filter(function(u) { return u.port !== srv.port })
@@ -796,6 +807,16 @@ function withoutNothingChanged(why) {
   return String(why).replace(/ Nothing was changed\.$/, "").replace(/ Nothing was changed; try/, " Try")
 }
 
+// The same releases, in any order, before the same last step. The order of the releases follows the
+// ports and each router's model list, and which goes first does not matter
+function sameSteps(a, b) {
+  function key(steps) {
+    var k = steps.map(function(s) { return JSON.stringify([s.action, s.port, s.model]) })
+    return JSON.stringify([k.slice(0, -1).sort(), k.slice(-1)])
+  }
+  return key(a) === key(b)
+}
+
 // After each poll. After the program check, and before the LAST step, the plan is made again on
 // this poll: if another model took the GPU meanwhile, or a port's state is unknown, the switch
 // fails and nothing more runs.
@@ -817,7 +838,7 @@ function swapTick(swap, info, hints, now, timeoutMs) {
   var s = swap.steps[i]
   var again
   // The check ran on its own: before anything is released, the plan is made again on this poll
-  // and must still give the same steps
+  // and must still give the same steps (sameSteps)
   if (step.action === "check") {
     again = plan(info, swap.target, hints)
     if (!again.blocked && again.steps.length === 0) {
@@ -825,7 +846,7 @@ function swapTick(swap, info, hints, now, timeoutMs) {
       out.flash = again.label
       return out
     }
-    if (again.blocked || JSON.stringify(again.steps) !== JSON.stringify(swap.steps.slice(i))) {
+    if (again.blocked || !sameSteps(again.steps, swap.steps.slice(i))) {
       // failureText says "Nothing else was changed", so the reason does not say it too
       out.swap = withSwap(swap, { failed: again.blocked
         ? "stopped before anything was released: " + withoutNothingChanged(again.blocked)

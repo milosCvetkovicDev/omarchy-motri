@@ -38,13 +38,16 @@ program.
 - A llama.cpp `llama-server` on a loopback port. `--metrics` adds the speeds and token totals;
   without `/slots` the bar cannot show live tokens/s.
 - At these paths: `/usr/bin/bash`, `curl`, `jq`, `ss`, `systemctl`, `systemd-run`, `journalctl`,
-  `timeout`, `head`, `cat`, `realpath` and `stat` (all under `/usr/bin`).
+  `timeout`, `head`, `cat`, `grep`, `realpath` and `stat` (all under `/usr/bin`).
 - Optional, also under `/usr/bin`: `nvidia-smi` for the GPU row, `wl-copy` for the copy buttons, `xdg-open` for the web
   UI, `notify-send`, and a terminal for the logs. The helpers run with `PATH=/usr/bin`, so the
   terminal itself must be under `/usr/bin` too: `xdg-terminal-exec` is used when it finds a
   terminal there, else the first of `ghostty`, `alacritty`, `kitty` and `foot`; with none of them
-  a notification says so. An `xdg-terminal-exec` too old to know `--print-id` is never asked
-  first: it comes after those four, and when it finds no terminal either, no notification is sent.
+  a notification says so. An `xdg-terminal-exec` whose own file does not name `--print-id` (one
+  too old to know it, or a wrapper script that only passes its arguments on) is never asked first:
+  it comes after those four, and when it finds no terminal either, no notification is sent. If
+  the launcher behind your wrapper knows the option, name `--print-id` in the wrapper to have it
+  asked first; a comment is enough.
 
 ## Install
 
@@ -249,14 +252,16 @@ name the widget does not read for that port (a switch cannot stop that one): it 
 where the widget cannot see it, so the message names it and how to stop it. Starts, loads and the restarts
 above are also refused while those units cannot be listed.
 A click is also refused, and a fresh poll started, when the last status is older than two poll
-intervals.
+intervals, or was read with other `ports` or `units` than the settings have now.
 
 A switch lives only in the running widget. A plugin reload or shell restart in the middle of one
 drops it: a model already stopped or unloaded stays that way, the target is not started or
 loaded, and the panel does not remember or mention it afterwards. Check the panel and start the
 target by hand.
 
-It runs only on a click, one action at a time; a second click while one runs is ignored. A holder
+It runs only on a click, one action at a time; a second click while one runs is ignored. A click
+on a model's row runs nothing when a poll put another model in that row, or changed the number of
+rows, between the press and the release, and the panel says so. A holder
 the widget cannot stop (a server started outside any known unit) blocks the switch with a message
 instead of being worked around. Starting a router is planned like any start, because its preset
 can load a model on startup (`load-on-startup`), which the widget cannot see in advance. For the
@@ -312,8 +317,9 @@ The widget checks only the value's form. In a switch, where the start is the las
 runs the file checks alone (`llama-ctl.sh check <port> <program>`, which touches no unit), so a
 program that fails them (missing, not executable, in a folder others can write) fails the switch
 before the other model is stopped or unloaded. After the check, the switch is planned again on the
-next poll, and it fails with nothing released unless that plan gives the same steps (a port whose
-state that poll cannot read fails it too; click again). The start checks the file again.
+next poll, and it fails with nothing released unless that plan gives the same steps, whatever the
+order of the releases (a port whose state that poll cannot read fails it too; click again). The
+start checks the file again.
 
 systemd owns the process tree, so stop reaches every child, there are no PID files, and the log is
 in the user journal:
@@ -386,9 +392,13 @@ row; the history goes back as far as the journal does. The widget does not run t
   systemd keeps the transient unit file in `$XDG_RUNTIME_DIR/systemd/transient/`.
 - Processes: `bin/llama-info.sh` per poll (`curl`, `jq`, one `systemctl --user show`, one
   `ss -Hltnp`, and `nvidia-smi` only while the panel is open); `wl-copy` for the copy buttons;
-  `xdg-open` for the web UI; a terminal running `journalctl` for logs; `realpath` and `stat` to
-  check `serverProgram`, then `systemd-run`, `systemctl --user` and `curl` for start, stop, load
-  and unload; and the `serverProgram` you set, which systemd runs in the transient unit.
+  `xdg-open` for the web UI; for logs, a terminal running `journalctl`, after `grep` has looked
+  for `--print-id` in `xdg-terminal-exec` and, when it is there, `xdg-terminal-exec --print-id`
+  has said whether it finds a terminal; `realpath` and `stat` to check `serverProgram`, then
+  `systemd-run` and `systemctl --user` for start, stop and restart; `jq` and `curl` for load and
+  unload; `notify-send` when an action fails; and the `serverProgram` you set, which systemd runs
+  in the transient unit. The helpers also use `timeout` to end a call that takes too long and
+  `head` to cap what they read.
 
 ## Security
 
@@ -459,7 +469,10 @@ not executable, writable by the group, below `/tmp`, a symlink to a path with ot
 none set) must fail before the state read, also on restart, and `/usr/bin/true` and a symlink to it
 must pass them. A file owned by another user is not tested, since that needs a second account.
 `Model.js` (validation, state, swap guard and its wiring: plan, step exits, the re-plan before the
-last step, timeouts, failure text; bar text) runs under `qmltestrunner`; the QML audit is
+last step, timeouts, failure text; bar text) runs under `qmltestrunner`, and so does
+`LlamaChip.qml` with real mouse events (`tests/stubs` stands in for the shell's `qs.Commons`). The
+longest restart is traced, and the time limits of its commands must add up to less than the 85 s
+at which the widget kills it. The QML audit is
 first checked against fixtures it must flag. Full mode also reads the real `nvidia-smi`, systemd
 unit state and listening sockets, read-only.
 

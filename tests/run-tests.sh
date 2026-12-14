@@ -50,12 +50,14 @@ cleanup() {
   /usr/bin/rm -f -- "$tmp/pwned" "$tmp/audit/bad.qml" "$tmp/audit/good.qml" "$tmp/ctl.err"
   /usr/bin/rmdir -- "$tmp/audit" 2>/dev/null
   /usr/bin/rm -f -- "$tmp/term/launcher-none" "$tmp/term/launcher-ok" "$tmp/term/launcher-old" "$tmp/term/term" \
-    "$tmp/term/notifier" "$tmp/term/notifier-slow" "$tmp/term/log"
+    "$tmp/term/notifier" "$tmp/term/notifier-slow" "$tmp/term/log" \
+    "$tmp/term/wrapper-silent" "$tmp/term/wrapper-named"
   /usr/bin/rmdir -- "$tmp/term" 2>/dev/null
   /usr/bin/rm -f -- "$tmp/jr/nomatch" "$tmp/jr/fail" "$tmp/jr/other" "$tmp/jr/lines" "$tmp/jr/slow" \
     "$tmp/jr/fixture" "$tmp/jr/log" "$tmp/jr/partial" "$tmp/jr/slow2"
   /usr/bin/rmdir -- "$tmp/jr" 2>/dev/null
-  /usr/bin/rm -f -- "$tmp/cs/systemctl" "$tmp/cs/systemd-run" "$tmp/cs/state" "$tmp/cs/log"
+  /usr/bin/rm -f -- "$tmp/cs/systemctl" "$tmp/cs/systemd-run" "$tmp/cs/state" "$tmp/cs/log" \
+    "$tmp/cs/stalled" "$tmp/cs/gap"
   /usr/bin/rmdir -- "$tmp/cs" 2>/dev/null
   /usr/bin/rm -f -- "$tmp/is/systemctl" "$tmp/is/out" "$tmp/is/rc" "$tmp/is/log"
   /usr/bin/rmdir -- "$tmp/is" 2>/dev/null
@@ -736,16 +738,18 @@ done
 /usr/bin/mkdir -m 700 -- "$tmp/cs"
 for stub in systemctl systemd-run; do
   case $stub in
-    systemctl) body='echo "systemctl $*" >>"${0%/*}/log"; case " $* " in *" show "*) /usr/bin/cat -- "${0%/*}/state" ;; esac' ;;
+    # a stop leaves the unit inactive, so a restart goes on to its start
+    systemctl) body='echo "systemctl $*" >>"${0%/*}/log"; case " $* " in *" show "*) /usr/bin/cat -- "${0%/*}/state" ;; *" stop "*) printf "ActiveState=inactive\\nSubState=dead\\n" >"${0%/*}/state" ;; esac' ;;
     systemd-run) body='for a in "$@"; do echo "run> $a" >>"${0%/*}/log"; done' ;;
   esac
   printf '#!/usr/bin/bash\n%s\n' "$body" >"$tmp/cs/$stub"
   /usr/bin/chmod 700 -- "$tmp/cs/$stub"
 done
+ctl_trace=()   # (-x): the next ctl_stubbed calls write bash's trace to ctl.err
 ctl_stubbed() {
   guard "$@"
   : >"$tmp/cs/log"
-  sandbox /usr/bin/bash -c '. "$1"; SYSTEMCTL=$2; SYSTEMD_RUN=$3; shift 3; main "$@"' \
+  sandbox /usr/bin/bash "${ctl_trace[@]}" -c '. "$1"; SYSTEMCTL=$2; SYSTEMD_RUN=$3; shift 3; main "$@"' \
     _ "$ctl" "$tmp/cs/systemctl" "$tmp/cs/systemd-run" "$@" 2>"$tmp/ctl.err"
 }
 stub_state() {
@@ -791,6 +795,52 @@ want=$(printf 'run> %s\n' --user --quiet "--unit=motri-llama-server-$p.service" 
 expect "ctl stub start, widget unit: systemd-run gets exactly this argv" "$(grep '^run> ' "$tmp/cs/log")" "$want"
 expect "ctl stub start, widget unit: the failed state is reset first" \
   "$(grep -cxF -- "systemctl --user reset-failed -- motri-llama-server-$p.service" "$tmp/cs/log")" 1
+
+# Issue 2: the widget kills a control command at ctlDeadline (BarWidget.qml), so a restart's worst
+# case must end before it, whatever program is set. restart_budget adds up every
+# `timeout -k <kill after> <limit>` a restart really runs, read from bash's trace; the stubs answer
+# at once, with the states that make a restart run every step.
+restart_budget() {
+  local line sum=0
+  stub_state active running
+  ctl_trace=(-x)
+  ctl_stubbed restart "$p" "$1"
+  ctl_trace=()
+  while IFS= read -r line; do
+    [[ $line =~ ^\++\ /usr/bin/timeout\ -k\ ([0-9]+)\ ([0-9]+)\  ]] && sum=$((sum + BASH_REMATCH[1] + BASH_REMATCH[2]))
+  done <"$tmp/ctl.err"
+  echo "$sum"
+}
+deadline_s=$(($(grep -A1 -E '^    id: ctlDeadline$' "$root/BarWidget.qml" | grep -oE '[0-9]+$') / 1000))
+expect "ctl budget: the widget's deadline was read" "$((deadline_s > 0))" 1
+deep=$(/usr/bin/realpath -e -- /usr/lib/qt6/bin/qmltestrunner)
+for prog in "$mu" /usr/bin/true "$deep"; do
+  case $prog in "$mu") want=72 ;; *) want=68 ;; esac
+  got=$(restart_budget "$prog")
+  expect "ctl budget: the limits of a restart of $prog add up to $want s" "$got" "$want"
+  # 6 s: the notification of a failed step (5+1, pinned below)
+  expect "ctl budget: that and a notification end before the widget's deadline ($((got + 6)) < $deadline_s)" \
+    "$((got + 6 < deadline_s))" 1
+  expect "ctl budget: that restart went through to its start" "$(grep -cE -- '^(systemctl --user start|run> --$)' "$tmp/cs/log")" 1
+done
+# The owner checks share one time limit: when it runs out the message says that, not that an owner
+# or a mode is wrong, and nothing was stopped
+printf '%s\n' 'function /usr/bin/timeout {' '  case " $* " in *" /usr/bin/stat "*) return 124 ;; esac' \
+  '  command /usr/bin/timeout "$@"' '}' >"$tmp/cs/stalled"
+true_real=$(/usr/bin/realpath -e -- /usr/bin/true)
+ctl_env=("BASH_ENV=$tmp/cs/stalled")
+prog_case "on a stalled mount" \
+  "The owner and permissions of the server program's path could not be read in time: $true_real" \
+  restart "$p" /usr/bin/true
+# One folder stat gives no line for (here /usr, whatever the exit status) refuses the program and is
+# the one named, not the next folder whose line took its place
+printf '%s\n' 'function /usr/bin/timeout {' '  case " $* " in *" /usr/bin/stat "*) command /usr/bin/timeout "$@" |' \
+  '    /usr/bin/grep -v " /usr$"; return 0 ;; esac' '  command /usr/bin/timeout "$@"' '}' >"$tmp/cs/gap"
+ctl_env=("BASH_ENV=$tmp/cs/gap")
+prog_case "with a folder that cannot be read" \
+  "A folder above the server program must be owned by you or root and not writable by group or others: /usr" \
+  start "$p" /usr/bin/true
+ctl_env=()
 
 # PR 6 review CR-3: `check` runs the program checks alone, before a switch releases anything. It
 # never reaches systemd: the stub logs no call, and in the plain sandbox no state read is tried.
@@ -849,12 +899,15 @@ expect "ctl unload: nothing listening -> exit 1" "$?" 1
 # PATH=/usr/bin). Then the direct terminals are tried, and with none the notice is sent. Stubs
 # under $tmp stand in for the launcher, a terminal and notify-send; each logs how it was called.
 /usr/bin/mkdir -- "$tmp/term"
-for stub in launcher-none launcher-ok launcher-old term notifier notifier-slow; do
+for stub in launcher-none launcher-ok launcher-old wrapper-silent wrapper-named term notifier notifier-slow; do
   case $stub in
     launcher-none) body='[ "${1:-}" = --print-id ] && exit 1; echo "launched $*" >>"${0%/*}/log"; exit 1' ;;
     launcher-ok) body='[ "${1:-}" = --print-id ] && { echo t.desktop; exit 0; }; echo "launched $*" >>"${0%/*}/log"' ;;
     # a launcher from before the probe option: it would take any first word for the command
     launcher-old) body='echo "launched $*" >>"${0%/*}/log"' ;;
+    # wrapper scripts around the launcher above that knows the option
+    wrapper-silent) body='exec "${0%/*}/launcher-ok" "$@"' ;;
+    wrapper-named) body='exec "${0%/*}/launcher-ok" "$@"   # passes --print-id on' ;;
     term) body='echo "term $*" >>"${0%/*}/log"' ;;
     notifier) body='echo "notice $*" >>"${0%/*}/log"' ;;
     notifier-slow) body='/usr/bin/sleep 30; echo "late notice" >>"${0%/*}/log"' ;;
@@ -885,6 +938,17 @@ expect "term: an older launcher is not probed; a direct terminal runs the comman
 expect "term: an older launcher is the last resort before the notice" \
   "$(term_run "$tmp/term/launcher-old" "$tmp/term/notifier" "$tmp/term/absent" -- /usr/bin/journalctl -f)" \
   "launched /usr/bin/journalctl -f"
+# Issue 3: a wrapper script that does not name the option cannot be told from an older launcher, so
+# it is treated as one; naming it, in a comment too, is enough (README, Requirements)
+expect "term: a wrapper that does not name --print-id comes after the direct terminals" \
+  "$(term_run "$tmp/term/wrapper-silent" "$tmp/term/notifier" "$tmp/term/term" -- /usr/bin/journalctl -f)" \
+  "term -e /usr/bin/journalctl -f"
+expect "term: that wrapper still runs the command when there is no direct terminal" \
+  "$(term_run "$tmp/term/wrapper-silent" "$tmp/term/notifier" "$tmp/term/absent" -- /usr/bin/journalctl -f)" \
+  "launched /usr/bin/journalctl -f"
+expect "term: a wrapper that names --print-id is asked first" \
+  "$(term_run "$tmp/term/wrapper-named" "$tmp/term/notifier" "$tmp/term/term" -- /usr/bin/journalctl -f)" \
+  "launched /usr/bin/journalctl -f"
 # PR 5 review R2-10: the command must be there and start with an absolute path, so no launcher or
 # terminal can read it as an option; anything else runs nothing and sends no notice
 for argv in "" "journalctl -f" "-e /usr/bin/journalctl" "--print-id"; do
@@ -906,6 +970,14 @@ if QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input "$here/tst_mo
 else
   fail "Model.js tests"
   grep -E 'FAIL|Totals|error' "$tmp/qmltest.log" | head -n 30
+fi
+# LlamaChip.qml needs the shell's qs.Commons; tests/stubs has the one function it uses
+if QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -import "$here/stubs" -input "$here/tst_chip.qml" \
+  >"$tmp/qmltest.log" 2>&1; then
+  pass "LlamaChip.qml: $(grep -E '^Totals:' "$tmp/qmltest.log")"
+else
+  fail "LlamaChip.qml tests"
+  grep -E -A 2 'FAIL|Totals|error|not installed' "$tmp/qmltest.log" | head -n 40
 fi
 /usr/bin/rm -f -- "$tmp/qmltest.log"
 
@@ -1053,6 +1125,43 @@ if grep -qF 'modelBlock.m.key !== "" && modelBlock.m.key === root.selectedKey' -
 else
   fail "qml: LlamaServer.qml can draw the placeholder row as selected"
 fi
+# Issue 3: a click dropped because the rows moved says so, on every chip that has a row's key
+expect "qml: each chip with a row's key flashes when its click is dropped (chips with a key / with the flash)" \
+  "$(grep -cE '^ +key: modelBlock\.m\.key$' "$root/LlamaServer.qml")/$(grep -cE '^ +onDropped: root\.host\.setFlash\(Model\.LIST_CHANGED\)$' "$root/LlamaServer.qml")" "3/3"
+# Issue 3 and PR 5 review 1: a status asked for with other ports or units is no status for a click,
+# both the one already there and the one a running poll still brings, and moves no switch on
+expect "qml: changed ports or units void the last status and the running poll's" \
+  "$(grep -cxF -- '  readonly property string asking: portsArg + " " + unitsArg' "$root/BarWidget.qml")$(
+    grep -cxF -- '  onAskingChanged: root.infoAt = 0' "$root/BarWidget.qml")$(
+    grep -cxF -- '    infoProc.askedFor = root.asking' "$root/BarWidget.qml")$(
+    grep -cxF -- '      var startedAt = Model.statusAt(infoProc.startedAt, infoProc.askedFor, root.asking)' "$root/BarWidget.qml")$(
+    grep -cxF -- '    if (startedAt > 0) root.advanceSwap(now)' "$root/BarWidget.qml")/$(
+    grep -cF -- 'infoProc.startedAt)' "$root/BarWidget.qml")" "11111/0"
+
+# ---- README: the programs the plugin runs (issue 4) ----
+# programs <file>...: every program those files name by its /usr/bin path
+programs() { grep -ohE '/usr/bin/[a-z0-9-]+' -- "$@" | sort -u; }
+# unnamed <text>: the programs on stdin that the text does not show as `name`, `name arguments` or
+# `/usr/bin/name`
+unnamed() {
+  local prog
+  while IFS= read -r prog; do
+    prog=${prog##*/}
+    grep -qE -- "\`(/usr/bin/)?$prog[\` ]" <<<"$1" || printf '%s ' "$prog"
+  done
+}
+requirements=$(sed -n '/^## Requirements$/,/^## Install$/p' "$root/README.md")
+processes=$(sed -n '/^- Processes:/,/^$/p' "$root/README.md")
+all=$(programs "$root"/bin/*.sh "$root"/*.qml "$root/Model.js")
+# control: the lists and the two parts of the README were found, and a missing name is reported
+expect "readme: the check sees the programs, and reports one that is missing" \
+  "$(grep -cxE '/usr/bin/(curl|grep|wl-copy|xdg-open)' <<<"$all")/$(unnamed "$requirements" <<<"/usr/bin/nosuch")/$(unnamed "$processes" <<<"/usr/bin/curl")" \
+  "4/nosuch /"
+expect "readme: Requirements names every program the plugin runs" "$(unnamed "$requirements" <<<"$all")" ""
+# what the widget itself runs: not llama-report.sh, and bash and the four terminals go without saying
+expect "readme: Processes names every program the widget runs" \
+  "$(programs "$root"/bin/llama-{info,ctl,term}.sh "$root"/*.qml "$root/Model.js" \
+    | grep -vxE '/usr/bin/(bash|ghostty|alacritty|kitty|foot)' | unnamed "$processes")" ""
 
 # ---- llama-report.sh: per-request history from the journal (fixture on stdin, no journal read) ----
 report="$root/bin/llama-report.sh"

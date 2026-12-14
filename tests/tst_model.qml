@@ -518,6 +518,48 @@ TestCase {
     compare(Model.ctlArgs("check", 18080, "", {}, ""), null)
   }
 
+  // Issue 3: the release steps follow the order of the ports and of each router's models. The same
+  // releases in another order are the same plan, so the switch goes on; other releases still stop it
+  function test_swap_check_ignores_the_release_order() {
+    function held(models) {
+      return Model.validate(raw([offAt(18080), router(18081, models.map(function(id) { return m(id, "loaded") })),
+                                 router(18082, [m("gemma", "loaded")])]))
+    }
+    var r = Model.startSwap(held(["qwen-a", "qwen-b"]), { action: "start", port: 18080 }, {}, 10000, 9000, 4000)
+    compare(r.swap.steps.map(function(s) { return s.action + " " + s.port + " " + s.model }),
+            ["check 18080 ", "unload 18081 qwen-a", "unload 18081 qwen-b", "unload 18082 gemma", "start 18080 "])
+    var checked = Model.stepExit(r.swap, 0, 0, 11000).swap
+    var t = Model.swapTick(checked, held(["qwen-b", "qwen-a"]), {}, 12000, 30000)
+    compare(t.swap.failed, "")
+    compare(t.run, { action: "unload", port: 18081, model: "qwen-a" })
+    compare(t.swap.steps, r.swap.steps, "the steps shown to the user stay the planned ones")
+    // as many releases, but one of another model; one more; one fewer
+    var other = [["qwen-a", "qwen-c"], ["qwen-b", "qwen-a", "qwen-c"], ["qwen-b"]]
+    for (var i = 0; i < other.length; i++) {
+      t = Model.swapTick(checked, held(other[i]), {}, 12000, 30000)
+      compare(t.run, null, other[i].join())
+      compare(t.swap.failed, "the status changed after the check, so nothing was released", other[i].join())
+    }
+  }
+
+  // Issue 3 and PR 5 review 1: the commands follow the current ports and units, so a status that was
+  // asked for with others decides nothing: no plan, no check step, no restart, until a new poll
+  function test_status_of_other_settings_is_no_status() {
+    compare(Model.statusAt(9000, "18080 18080=llama", "18080 18080=llama"), 9000)
+    compare(Model.statusAt(9000, "18080 ", "18080 18080=llama"), 0, "a unit was mapped")
+    compare(Model.statusAt(9000, "18080 18080=llama", "18080 "), 0, "a unit was unmapped")
+    var stale = "The status is not fresh; checking again. Click once more in a moment."
+    // 18080 was just mapped: this poll still calls it a transient port, so a known single server
+    var mapped = Model.validate(raw([offAt(18080), router(18081, [m("inkling-mini", "loaded")])]))
+    var r = Model.startSwap(mapped, { action: "start", port: 18080 }, {}, 10000, 0, 4000)
+    compare([r.swap, r.run, r.flash, r.poll], [null, null, stale, true])
+    // 18080 was just unmapped: its restart would run serverProgram, not the unit this poll saw. A
+    // merely old status does not stop the restart of a mapped single server, as before
+    var unmapped = Model.validate(raw([single(18080, { unit: "llama-qwen", unitKind: "service", owner: "llama-qwen" })]))
+    compare(Model.restartBlocked(unmapped, 18080, {}, 100000, 0, 10000), stale)
+    compare(Model.restartBlocked(unmapped, 18080, {}, 100000, 50000, 10000), "")
+  }
+
   // ---- PR 5 review R2-5: a click goes to the row that was pressed, or nowhere ----
   function test_same_target() {
     verify(Model.sameTarget("18081/inkling-mini", "18081/inkling-mini"))
