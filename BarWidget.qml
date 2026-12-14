@@ -366,8 +366,10 @@ BarWidget {
   // Server and model control (llama-ctl.sh). Its output is not read; the helper reports failures
   // with its own notification and every systemctl, systemd-run and curl call in it has a deadline.
   // restart is the longest (timeout T plus kill-after K each): 72 s for a service unit (read the
-  // state 3+1, stop 30+2, read 3+1, start 30+2) and 60 s for a transient one (read 4, stop 32, reset-failed
-  // 4, read 4, reset-failed 4, systemd-run 10+2), plus notify-send (5+1) on a failure path.
+  // state 3+1, stop 30+2, read 3+1, start 30+2) and 68 s for a transient one (the program check's
+  // realpath 3+1 and stat 3+1, read 4, stop 32, reset-failed 4, read 4, reset-failed 4, systemd-run
+  // 10+2), plus notify-send (5+1) on a failure path. tests/run-tests.sh adds these up from a traced
+  // restart and compares them with ctlDeadline.
   // exitStatus is compared with 0 (normal exit): Quickshell's Process has no
   // NormalExit enum of its own.
   Process {

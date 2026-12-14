@@ -80,16 +80,29 @@ notify() {
   /usr/bin/timeout -k 1 5 /usr/bin/notify-send -a "llama.cpp" "llama.cpp" "$1"
 }
 
-# safe_owner <path>: status 0 when the path is owned by this user or root and its mode lets
+# safe_owners <path>...: status 0 when every path is owned by this user or root and its mode lets
 # neither group nor others write (a POSIX ACL that grants a write shows in the group bits as its
-# mask, so it is refused too)
-safe_owner() {
-  local st
-  st=$(/usr/bin/timeout -k 1 3 /usr/bin/stat -c '%u %a' -- "$1" 2>/dev/null) || return 1
-  # %a drops leading zeros (0055 prints as 55)
-  [[ $st =~ ^([0-9]+)\ ([0-7]{1,4})$ ]] || return 1
-  { [ "${BASH_REMATCH[1]}" = "$EUID" ] || [ "${BASH_REMATCH[1]}" = 0 ]; } || return 1
-  [ $((8#${BASH_REMATCH[2]} & 8#022)) -eq 0 ]
+# mask, so it is refused too). Status 1: BAD = the first path that fails or cannot be read. Status
+# 2: the time limit ran out. One stat reads them all, so the limit does not grow with the depth of
+# the path (the widget's deadline counts on that, see ctlProc in BarWidget.qml).
+safe_owners() {
+  local out rc path i=0
+  local lines=()
+  BAD=$1
+  out=$(/usr/bin/timeout -k 1 3 /usr/bin/stat -c '%u %a %n' -- "$@" 2>/dev/null)
+  rc=$?
+  case $rc in 124 | 137) return 2 ;; esac
+  mapfile -t lines <<<"$out"
+  for path in "$@"; do
+    BAD=$path
+    # a path stat could not read has no line, so the next line names another path.
+    # %a drops leading zeros (0055 prints as 55)
+    [[ ${lines[i]:-} =~ ^([0-9]+)\ ([0-7]{1,4})\ (/.*)$ ]] && [ "${BASH_REMATCH[3]}" = "$path" ] || return 1
+    { [ "${BASH_REMATCH[1]}" = "$EUID" ] || [ "${BASH_REMATCH[1]}" = 0 ]; } || return 1
+    [ $((8#${BASH_REMATCH[2]} & 8#022)) -eq 0 ] || return 1
+    i=$((i + 1))
+  done
+  [ "$rc" -eq 0 ]
 }
 
 # check_program: SERVER = the resolved serverProgram, after the checks below; status 1 (after
@@ -99,6 +112,7 @@ safe_owner() {
 # time between this check and the start gives no one else a way in.
 check_program() {
   local p=$PROG real d
+  local paths=()
   if [ -z "$p" ]; then
     notify "No server program is set for port $port (the serverProgram setting)."
     return 1
@@ -129,19 +143,30 @@ check_program() {
     notify "Server program is not an executable file: $real"
     return 1
   fi
-  if ! safe_owner "$real"; then
-    notify "Server program must be owned by you or root and not writable by group or others: $real"
-    return 1
-  fi
+  # the program first, then the folders above it up to /
+  paths=("$real")
   d=$real
   while [ "$d" != / ]; do
     d=${d%/*}
     [ -z "$d" ] && d=/
-    if ! safe_owner "$d"; then
-      notify "A folder above the server program must be owned by you or root and not writable by group or others: $d"
-      return 1
-    fi
+    paths+=("$d")
   done
+  safe_owners "${paths[@]}"
+  case $? in
+    0) ;;
+    2)
+      notify "The owner and permissions of the server program's path could not be read in time: $real"
+      return 1
+      ;;
+    *)
+      if [ "$BAD" = "$real" ]; then
+        notify "Server program must be owned by you or root and not writable by group or others: $real"
+      else
+        notify "A folder above the server program must be owned by you or root and not writable by group or others: $BAD"
+      fi
+      return 1
+      ;;
+  esac
   SERVER=$real
   return 0
 }

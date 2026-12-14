@@ -55,7 +55,8 @@ cleanup() {
   /usr/bin/rm -f -- "$tmp/jr/nomatch" "$tmp/jr/fail" "$tmp/jr/other" "$tmp/jr/lines" "$tmp/jr/slow" \
     "$tmp/jr/fixture" "$tmp/jr/log" "$tmp/jr/partial" "$tmp/jr/slow2"
   /usr/bin/rmdir -- "$tmp/jr" 2>/dev/null
-  /usr/bin/rm -f -- "$tmp/cs/systemctl" "$tmp/cs/systemd-run" "$tmp/cs/state" "$tmp/cs/log"
+  /usr/bin/rm -f -- "$tmp/cs/systemctl" "$tmp/cs/systemd-run" "$tmp/cs/state" "$tmp/cs/log" \
+    "$tmp/cs/stalled" "$tmp/cs/gap"
   /usr/bin/rmdir -- "$tmp/cs" 2>/dev/null
   /usr/bin/rm -f -- "$tmp/is/systemctl" "$tmp/is/out" "$tmp/is/rc" "$tmp/is/log"
   /usr/bin/rmdir -- "$tmp/is" 2>/dev/null
@@ -736,16 +737,18 @@ done
 /usr/bin/mkdir -m 700 -- "$tmp/cs"
 for stub in systemctl systemd-run; do
   case $stub in
-    systemctl) body='echo "systemctl $*" >>"${0%/*}/log"; case " $* " in *" show "*) /usr/bin/cat -- "${0%/*}/state" ;; esac' ;;
+    # a stop leaves the unit inactive, so a restart goes on to its start
+    systemctl) body='echo "systemctl $*" >>"${0%/*}/log"; case " $* " in *" show "*) /usr/bin/cat -- "${0%/*}/state" ;; *" stop "*) printf "ActiveState=inactive\\nSubState=dead\\n" >"${0%/*}/state" ;; esac' ;;
     systemd-run) body='for a in "$@"; do echo "run> $a" >>"${0%/*}/log"; done' ;;
   esac
   printf '#!/usr/bin/bash\n%s\n' "$body" >"$tmp/cs/$stub"
   /usr/bin/chmod 700 -- "$tmp/cs/$stub"
 done
+ctl_trace=()   # (-x): the next ctl_stubbed calls write bash's trace to ctl.err
 ctl_stubbed() {
   guard "$@"
   : >"$tmp/cs/log"
-  sandbox /usr/bin/bash -c '. "$1"; SYSTEMCTL=$2; SYSTEMD_RUN=$3; shift 3; main "$@"' \
+  sandbox /usr/bin/bash "${ctl_trace[@]}" -c '. "$1"; SYSTEMCTL=$2; SYSTEMD_RUN=$3; shift 3; main "$@"' \
     _ "$ctl" "$tmp/cs/systemctl" "$tmp/cs/systemd-run" "$@" 2>"$tmp/ctl.err"
 }
 stub_state() {
@@ -791,6 +794,52 @@ want=$(printf 'run> %s\n' --user --quiet "--unit=motri-llama-server-$p.service" 
 expect "ctl stub start, widget unit: systemd-run gets exactly this argv" "$(grep '^run> ' "$tmp/cs/log")" "$want"
 expect "ctl stub start, widget unit: the failed state is reset first" \
   "$(grep -cxF -- "systemctl --user reset-failed -- motri-llama-server-$p.service" "$tmp/cs/log")" 1
+
+# Issue 2: the widget kills a control command at ctlDeadline (BarWidget.qml), so a restart's worst
+# case must end before it, whatever program is set. restart_budget adds up every
+# `timeout -k <kill after> <limit>` a restart really runs, read from bash's trace; the stubs answer
+# at once, with the states that make a restart run every step.
+restart_budget() {
+  local line sum=0
+  stub_state active running
+  ctl_trace=(-x)
+  ctl_stubbed restart "$p" "$1"
+  ctl_trace=()
+  while IFS= read -r line; do
+    [[ $line =~ ^\++\ /usr/bin/timeout\ -k\ ([0-9]+)\ ([0-9]+)\  ]] && sum=$((sum + BASH_REMATCH[1] + BASH_REMATCH[2]))
+  done <"$tmp/ctl.err"
+  echo "$sum"
+}
+deadline_s=$(($(grep -A1 -E '^    id: ctlDeadline$' "$root/BarWidget.qml" | grep -oE '[0-9]+$') / 1000))
+expect "ctl budget: the widget's deadline was read" "$((deadline_s > 0))" 1
+deep=$(/usr/bin/realpath -e -- /usr/lib/qt6/bin/qmltestrunner)
+for prog in "$mu" /usr/bin/true "$deep"; do
+  case $prog in "$mu") want=72 ;; *) want=68 ;; esac
+  got=$(restart_budget "$prog")
+  expect "ctl budget: the limits of a restart of $prog add up to $want s" "$got" "$want"
+  # 6 s: the notification of a failed step (5+1, pinned below)
+  expect "ctl budget: that and a notification end before the widget's deadline ($((got + 6)) < $deadline_s)" \
+    "$((got + 6 < deadline_s))" 1
+  expect "ctl budget: that restart went through to its start" "$(grep -cE -- '^(systemctl --user start|run> --$)' "$tmp/cs/log")" 1
+done
+# The owner checks share one time limit: when it runs out the message says that, not that an owner
+# or a mode is wrong, and nothing was stopped
+printf '%s\n' 'function /usr/bin/timeout {' '  case " $* " in *" /usr/bin/stat "*) return 124 ;; esac' \
+  '  command /usr/bin/timeout "$@"' '}' >"$tmp/cs/stalled"
+true_real=$(/usr/bin/realpath -e -- /usr/bin/true)
+ctl_env=("BASH_ENV=$tmp/cs/stalled")
+prog_case "on a stalled mount" \
+  "The owner and permissions of the server program's path could not be read in time: $true_real" \
+  restart "$p" /usr/bin/true
+# One folder stat gives no line for (here /usr, whatever the exit status) refuses the program and is
+# the one named, not the next folder whose line took its place
+printf '%s\n' 'function /usr/bin/timeout {' '  case " $* " in *" /usr/bin/stat "*) command /usr/bin/timeout "$@" |' \
+  '    /usr/bin/grep -v " /usr$"; return 0 ;; esac' '  command /usr/bin/timeout "$@"' '}' >"$tmp/cs/gap"
+ctl_env=("BASH_ENV=$tmp/cs/gap")
+prog_case "with a folder that cannot be read" \
+  "A folder above the server program must be owned by you or root and not writable by group or others: /usr" \
+  start "$p" /usr/bin/true
+ctl_env=()
 
 # PR 6 review CR-3: `check` runs the program checks alone, before a switch releases anything. It
 # never reaches systemd: the stub logs no call, and in the plain sandbox no state read is tried.
